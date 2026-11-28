@@ -1,486 +1,730 @@
-"""Textové menu CATSUB (Termux-friendly).
+"""CATSUB command line - a menu driven front end for the CC1101 tool.
 
-Spuštění:
-    python -m catsub.cli          (z nadřazené složky repozitáře)
-    python catsub/cli.py          (funguje díky úpravě sys.path níže)
+Launch either way:
+    python -m catsub.cli
+    python catsub/cli.py          (works from the repository folder)
+
+UI backend is picked at runtime: whiptail -> dialog -> curses -> plain text
+(override with the CATSUB_UI environment variable). Nothing is terminal
+specific, so the same menu works in Termux, over ssh or in a pipe.
 """
 
 from __future__ import annotations
 
-import collections
 import os
 import sys
+import threading
 import time
+from pathlib import Path
+from typing import Any, Optional
 
-# Ať jde skript spustit i přímo souborem, ne jen přes -m.
-if __package__ in (None, ""):
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from catsub import katcli, parse, replay  # noqa: E402
-from catsub.capture import capture_raw, capture_rxraw, capture_to_sub, configure_rx  # noqa: E402
-from catsub.config import Config  # noqa: E402
-from catsub.presets import (  # noqa: E402
-    COMMON_FREQS_MHZ,
-    PRESETS,
-    in_cc1101_band,
-)
-from catsub.serialio import open_radio  # noqa: E402
-
-
-# ─────────────────────────── drobné vstupní pomůcky ───────────────────────────
-
-def ask(prompt: str, default: str = "") -> str:
-    suffix = f" [{default}]" if default else ""
-    try:
-        val = input(f"{prompt}{suffix}: ").strip()
-    except EOFError:
-        return default
-    return val or default
+try:  # package import (python -m catsub.cli)
+    from . import capture, config, parse, presets, replay, ui
+    from .serialio import Radio, RadioError
+except ImportError:  # flat import (python catsub/cli.py)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import capture
+    import config
+    import parse
+    import presets
+    import replay
+    import ui
+    from serialio import Radio, RadioError
 
 
-def ask_float(prompt: str, default: float) -> float:
-    while True:
-        raw = ask(prompt, str(default))
+# Sentinel returned by the save dialog when the user wants a new capture.
+RETRY = object()
+
+
+# ------------------------------- small helpers -------------------------------
+
+def _stamp() -> str:
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def _work(cfg) -> Path:
+    path = Path(cfg.work_dir).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _write(cfg, name: str, text: str) -> Path:
+    path = Path(name)
+    if not path.is_absolute():
+        path = _work(cfg) / name
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return path
+
+
+def _raw_dump(cap, cfg, label: str) -> str:
+    header = [
+        "# CATSUB raw capture",
+        f"# source: {label}",
+        f"# time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"# frequency: {cfg.freq_mhz:g} MHz",
+        f"# preset: {cfg.preset}",
+        f"# rxraw step: {cap.step_us} us"
+        f" (effective {cap.step_us + cfg.overhead_us} us)",
+        f"# window: {cap.seconds:g} s",
+        f"# runs: {cap.report.get('runs', 0)}",
+        f"# frames: {len(cap.frames)}",
+        "",
+    ]
+    return "\n".join(header) + cap.hex_text.strip() + "\n"
+
+
+def _run_with_progress(title: str, text: str, seconds: float, func):
+    """Run `func` while the UI shows a progress bar for `seconds`."""
+    box: dict = {}
+
+    def worker() -> None:
         try:
-            return float(raw)
-        except ValueError:
-            print("  Zadej číslo.")
+            box["value"] = func()
+        except BaseException as exc:  # re-raised in the calling thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    ui.progress(title, text, seconds)
+    thread.join()
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
 
 
-def ask_int(prompt: str, default: int) -> int:
-    while True:
-        raw = ask(prompt, str(default))
-        try:
-            return int(raw)
-        except ValueError:
-            print("  Zadej celé číslo.")
+class Session:
+    """Lazily opened serial port, shared by all menu entries."""
+
+    def __init__(self, cfg) -> None:
+        self.cfg = cfg
+        self._radio: Optional[Radio] = None
+
+    def radio(self):
+        if self._radio is None:
+            self._radio = Radio(self.cfg.port, self.cfg.baud)
+            self._radio.open()
+        return self._radio
+
+    def drop(self) -> None:
+        if self._radio is not None:
+            try:
+                self._radio.close()
+            except Exception:
+                pass
+            self._radio = None
+
+    def close(self) -> None:
+        self.drop()
 
 
-def confirm(prompt: str) -> bool:
-    return ask(f"{prompt} (a/n)", "n").lower().startswith("a")
+# ----------------------------- frequency / preset ----------------------------
 
-
-def choose(title: str, options: list) -> "int | None":
-    print(title)
-    for i, opt in enumerate(options, 1):
-        print(f"  {i}) {opt}")
-    raw = ask("Volba", "")
-    if not raw.isdigit():
+def pick_frequency(cfg) -> Optional[float]:
+    items = [f"{freq:g} MHz" for freq in presets.COMMON_FREQS_MHZ]
+    items.append("Other frequency...")
+    items.append(f"Keep {cfg.freq_mhz:g} MHz")
+    index = ui.menu(
+        "Frequency",
+        items,
+        f"Current: {cfg.freq_mhz:g} MHz\nPick a band or type your own value.",
+        default=len(items) - 1,
+    )
+    if index is None:
         return None
-    idx = int(raw) - 1
-    return idx if 0 <= idx < len(options) else None
-
-
-def work_path(cfg: Config, name: str) -> str:
-    """Cesta ve work_dir; složku vytvoří, když chybí."""
-    try:
-        os.makedirs(cfg.work_dir, exist_ok=True)
-    except OSError:
-        return name
-    return os.path.join(cfg.work_dir, name)
-
-
-def show_decode(cfg: Config, path: str) -> list:
-    """Spustí `kat --decode` a vypíše, co signál je. Vrátí seznam dekódů
-    (prázdný = nic se nedekódovalo)."""
-    decodes, err = katcli.decode(cfg.kat_path, path)
-    if err:
-        print(f"  ! KAT: {err}")
-        return []
-    if not decodes:
-        print("  Typ signálu: nerozpoznán (žádný protokol).")
-        return []
-    print("  Typ signálu:")
-    for d in decodes:
-        print(f"    • {d}")
-    return decodes
-
-
-# ─────────────────────────── jednotlivé akce ───────────────────────────
-
-def pick_frequency(cfg: Config) -> float:
-    opts = [f"{f} MHz" for f in COMMON_FREQS_MHZ] + ["jiná…"]
-    idx = choose("Frekvence:", opts)
-    if idx is None:
-        return cfg.freq_mhz
-    if idx < len(COMMON_FREQS_MHZ):
-        freq = COMMON_FREQS_MHZ[idx]
+    if index == len(items) - 1:
+        return float(cfg.freq_mhz)
+    if index == len(items) - 2:
+        value = ui.ask_float("Frequency in MHz", cfg.freq_mhz)
+        if value is None:
+            return None
+        freq = float(value)
     else:
-        freq = ask_float("Frekvence v MHz", cfg.freq_mhz)
-    if not in_cc1101_band(freq):
-        print(f"  ! {freq} MHz je mimo pásma CC1101 (300–348 / 387–464 / 779–928).")
-        if not confirm("  Použít přesto?"):
-            return cfg.freq_mhz
+        freq = float(presets.COMMON_FREQS_MHZ[index])
+    if not presets.in_cc1101_band(freq):
+        ui.msg(
+            "Frequency warning",
+            f"{freq:g} MHz is outside the usable CC1101 bands "
+            "(300-348, 387-464, 779-928 MHz).\n\n"
+            "The capture will probably be empty. Continuing anyway.",
+        )
     return freq
 
 
-def pick_preset(cfg: Config) -> str:
-    keys = list(PRESETS.keys())
-    labels = [f"{k} — {PRESETS[k]['sub']}" for k in keys]
-    idx = choose("Preset (modulace):", labels)
-    return keys[idx] if idx is not None else cfg.preset
+def pick_preset(cfg) -> Optional[str]:
+    keys = list(presets.PRESETS)
+    items = [f"{key}  ({presets.sub_name(key)})" for key in keys]
+    items.append(f"Keep {cfg.preset}")
+    default = keys.index(cfg.preset) if cfg.preset in keys else 0
+    index = ui.menu(
+        "Preset",
+        items,
+        f"Current: {cfg.preset}\nModulation / bandwidth profile used by the firmware.",
+        default=default,
+    )
+    if index is None:
+        return None
+    if index == len(items) - 1:
+        return cfg.preset
+    return keys[index]
 
 
-def do_capture(cfg: Config) -> None:
-    freq = pick_frequency(cfg)
-    preset = pick_preset(cfg)
-    print(f"\nKrok vzorkování ~{cfg.effective_step_us:.1f} µs "
-          f"(recraw {cfg.recraw_arg} + režie {cfg.overhead_us:.1f}); "
-          f"max záznam ~{cfg.max_capture_ms:.0f} ms.")
-    radio = open_radio(cfg.serial_port, cfg.baud)
-    if radio is None:
-        return
-    try:
-        print("Čekám na signál (zmáčkni fob)…")
-        configure_rx(radio, freq, preset)
-        text = capture_raw(radio, cfg)
-    finally:
-        radio.close()
+# ------------------------------- save dialog ---------------------------------
 
-    runs = parse.hex_to_runs(text)
-    if not runs:
-        print("Nic nezachyceno.")
-        return
-    pick_frame_and_save(cfg, runs, cfg.recraw_arg, cfg.overhead_us,
-                       f"capture_{int(time.time())}.sub", raw_text=text)
+def _save_frame(frame, cap, cfg, label: str) -> Optional[Path]:
+    """Turn one frame into a .sub file, asking for the effective step."""
+    step = float(cap.step_us)
+    effective = step + cfg.overhead_us
+    report = parse.frame_report(frame, step)
+    body = (
+        f"{report['runs']} runs, {report['duration_us'] / 1000.0:.1f} ms, "
+        f"shortest run {report['min_run_samples']} sample(s)\n\n"
+        f"Effective step = rxraw step ({step:g}) + firmware overhead "
+        f"({cfg.overhead_us:g}) = {effective:g} us.\n"
+        "Fine tune it if KAT does not decode the result."
+    )
+    value = ui.ask_float(
+        "Effective step in us",
+        f"rxraw step {cap.step_us:g} us + firmware overhead {cfg.overhead_us:g} us",
+        effective,
+    )
+    if value is None:
+        return None
+    if value <= 0:
+        ui.msg("Invalid step", "The step must be greater than zero.")
+        return None
 
-
-def do_replay(cfg: Config) -> None:
-    path = ask("Cesta k .sub souboru", "")
-    if not path or not os.path.exists(path):
-        print("Soubor neexistuje.")
-        return
-    replay_path(cfg, path)
-
-
-def replay_path(cfg: Config, path: str) -> None:
-    """Přehraje .sub soubor na CC1101 (po potvrzení). Sdílí ho replay i emit-next."""
-    with open(path, "r", encoding="utf-8") as f:
-        sub_text = f.read()
-
-    freq_hz, key, chunks, info = replay.build_tx_plan(sub_text, cfg)
-    print(f"\nK vysílání: {info['freq_mhz']:.3f} MHz, preset {key} "
-          f"({PRESETS[key]['sub']}), {info['pulses']} pulzů, "
-          f"{info['tx_bytes']} bajtů v {len(chunks)} dávkách.")
-    if not in_cc1101_band(info["freq_mhz"]):
-        print("  ! Frekvence je mimo pásma CC1101.")
-    if not info["fits_buffer"]:
-        print(f"  ! Nevejde se do bufferu ({info['tx_bytes']} > "
-              f"{info['buffer_bytes']} B) — zvětši playraw krok.")
-        return
-    if info["preset_sub"] is None:
-        print("  ! .sub nemá preset — použit výchozí OOK650. Zkontroluj modulaci.")
-
-    if not confirm("VYSÍLAT? (fyzický RF přenos)"):
-        print("Zrušeno.")
-        return
-    radio = open_radio(cfg.serial_port, cfg.baud)
-    if radio is None:
-        return
-    try:
-        replay.send(radio, cfg, freq_hz, key, chunks)
-        print("Odvysíláno.")
-    finally:
-        radio.close()
+    pulses = parse.runs_to_pulses(frame, float(value))
+    if not pulses:
+        ui.msg("Nothing to save", "This frame has no pulses.")
+        return None
+    sub_text = parse.pulses_to_sub(pulses, cfg.freq_mhz, presets.sub_name(cfg.preset))
+    name = f"sub_{cfg.freq_mhz:g}MHz_{cfg.preset}_{_stamp()}.sub"
+    path = _write(cfg, name, sub_text)
+    ui.msg(
+        "Saved",
+        f"{path}\n\n{pulses.__len__()} pulses, step {float(value):g} us, "
+        f"{cfg.freq_mhz:g} MHz, preset {cfg.preset}\n"
+        f"(source: {label})",
+    )
+    return path
 
 
-def do_emit_next(cfg: Config) -> None:
-    """Zachycený .sub → KAT dekód (brána) → další rolling kód → vyslat."""
-    src = ask("Zdrojový .sub (zachycený stisk)", "")
-    if not src or not os.path.exists(src):
-        print("Soubor neexistuje.")
-        return
+def save_frame_interactive(cap, cfg, label: str = "capture", allow_retry: bool = True):
+    """Save dialog that never throws a capture away.
 
-    # Decode je povinný: když se nic nedekóduje, nemá cenu generovat další kód.
-    decodes = show_decode(cfg, src)
-    if not decodes:
-        print("Nic se nedekódovalo — další kód se nedá vygenerovat. Končím.")
-        return
+    The raw hex dump is written to the work directory *before* anything is
+    asked, so a wrong choice, a bad window or an empty buffer can always be
+    recovered. Returns ("saved", path), ("raw", path), RETRY or None.
+    """
+    step = float(cap.step_us)
+    raw_path = _write(cfg, f"raw_{_stamp()}.hex", _raw_dump(cap, cfg, label))
 
-    button = ask("Tlačítko (lock/unlock/trunk/panic nebo kód; prázdné = zachycené)", "")
-    stem = os.path.splitext(os.path.basename(src))[0]
-    tag = button or "next"
-    out = work_path(cfg, f"{stem}_{tag}.sub")
-    ok, msg = katcli.emit_next(cfg.kat_path, src, out, button or None)
-    if not ok:
-        print(f"  ! KAT: {msg}")
-        return
-    print(f"Vygenerováno: {msg}")
+    frames = list(cap.frames)
+    reports = [parse.frame_report(frame, step) for frame in frames]
+    usable = [i for i, rep in enumerate(reports) if not rep["silent"]]
+    suggested = max(usable, key=lambda i: reports[i]["runs"]) if usable else None
+    advice = parse.resolution_advice(cap.report)
 
-    if confirm("Přehrát teď na CC1101?"):
-        replay_path(cfg, out)
-    else:
-        print(f"Soubor připraven: {os.path.abspath(out)}")
-
-
-def pick_frame_and_save(cfg: Config, runs: List[parse.Run], arg: float, overhead: float,
-                        default_name: str, raw_text: str = "") -> None:
-    """Sdílený ocas pro „zachycení/soubor → .sub": ukáže efektivní krok
-    (argument + overhead) a NECHÁ HO DOLADIT, než se cokoli spočítá — to
-    samé číslo je u recraw i rxraw, žádná cesta ho nespočítá potichu. Pak
-    najde rámce (`split_frames`), navrhne nejpravděpodobněji čistý
-    (nejčastější délka napříč rámci — useknuté kusy bývají outliery),
-    necháš vybrat/potvrdit, uloží .sub a pošle do `kat --decode`.
-
-    `raw_text`: syrový hex výpis (recraw/rxraw/showraw), jak přišel po
-    sériovce nebo ze souboru — uloží se vedle .sub jako .hex, s hlavičkou
-    (efektivní krok, který rámec byl vybraný), pro sdílení/dokumentaci."""
-    print(f"\nEfektivní krok: {arg} (argument) + {overhead} (overhead) = {arg + overhead:.2f} µs")
-    new_overhead = ask_float("Uprav overhead, nebo potvrď Enter", overhead)
-    step_us = arg + new_overhead
-    if abs(new_overhead - overhead) > 1e-9:
-        print(f"  Nový efektivní krok: {step_us:.2f} µs")
-        if confirm("Uložit tenhle overhead do configu natrvalo?"):
-            cfg.overhead_us = round(new_overhead, 2)
-            cfg.save()
-
-    frames = parse.split_frames(runs)
-    if not frames:
-        print("Nenašel jsem žádný rámec (jen ticho).")
-        return
-
-    lengths = [sum(c for _, c in f) for f in frames]
-    mode_len = collections.Counter(lengths).most_common(1)[0][0]
-    suggested = next(i for i, l in enumerate(lengths, 1) if l == mode_len)
-
-    print(f"\nNalezeno rámců: {len(frames)}")
-    for i, (frame, length) in enumerate(zip(frames, lengths), 1):
-        shortest = min((c for _, c in frame), default=0)
-        mark = "  <- nejčastější délka (nejspíš čisté opakování)" if length == mode_len else ""
-        print(f"  {i}) {len(frame)} běhů, {length} vzorků (~{length*step_us/1000:.1f} ms), "
-              f"nejkratší běh {shortest} vzorků{mark}")
-
-    idx = ask_int("Který rámec převést (Enter = navržený)", suggested)
-    if not (1 <= idx <= len(frames)):
-        print("Neplatná volba.")
-        return
-    frame = frames[idx - 1]
-    report = parse.capture_report(frame, cfg.buffer_bytes)
-    advice = parse.resolution_advice(report)
-    if advice:
-        print(f"  ! {advice}")
-        # "Nejkratší běh 1 vzorek" u rámce s desítkami/stovkami běhů je
-        # skoro vždy šumový zákmit uprostřed delšího pulzu (reálný bit
-        # na tomhle kroku vychází na víc vzorků), ne skutečná kvantizace —
-        # nabídni vyčištění, než se z toho udělají pulzy.
-        if report["min_run_samples"] <= 1 and len(frame) > 20:
-            print(f"  (tenhle warning se týká jen pár ojedinělých zákmitů; "
-                  f"rámec má {len(frame)} běhů celkem — spíš šum na slabším "
-                  f"signálu než špatné rozlišení)")
-            if confirm("Vyčistit krátké šumové zákmity (denoise) před uložením?"):
-                before = len(frame)
-                frame = parse.denoise_runs(frame)
-                new_shortest = min((c for _, c in frame), default=0)
-                print(f"  Běhů: {before} → {len(frame)}; nejkratší běh teď {new_shortest} vzorků.")
-
-    freq = pick_frequency(cfg)
-    preset = pick_preset(cfg)
-    pulses = parse.runs_to_pulses(frame, step_us)
-    sub_text = parse.pulses_to_sub(pulses, int(freq * 1_000_000), PRESETS[preset]["sub"])
-
-    name = ask("Uložit jako soubor", default_name)
-    out = work_path(cfg, name) if os.path.dirname(name) == "" else name
-    with open(out, "w", encoding="utf-8", newline="\n") as f:
-        f.write(sub_text)
-    print(f"Uloženo: {os.path.abspath(out)}")
-
-    if raw_text:
-        hex_path = os.path.splitext(out)[0] + ".hex"
-        with open(hex_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(f"# Syrový hex výpis (recraw/rxraw/showraw) k {os.path.basename(out)}\n")
-            f.write(f"# Efektivní krok: {arg} (argument) + {new_overhead} (overhead) = {step_us:.2f} µs\n")
-            f.write(f"# Vybraný rámec: {idx}/{len(frames)}, {len(frame)} běhů\n\n")
-            f.write(raw_text)
-        print(f"Syrový hex uložen vedle: {os.path.abspath(hex_path)}")
-
-    show_decode(cfg, out)
-
-
-def do_capture_rxraw(cfg: Config) -> None:
-    """Živé zachycení přes `rxraw` s pevným časovým oknem — žádný trigger,
-    žádná race condition s časováním stisku (viz diskuze k `recraw`). Stiskni
-    fob kdykoliv v tom okně, klidně víckrát; z opakování vybereme to čisté."""
-    freq = pick_frequency(cfg)
-    preset = pick_preset(cfg)
-    duration = ask_float("Jak dlouho sbírat (s) — nech čas i na pár opakování", 5.0)
-    radio = open_radio(cfg.serial_port, cfg.baud)
-    if radio is None:
-        return
-    try:
-        print(f"Sbírám {duration:.1f} s — zmáčkni fob kdykoliv teď…")
-        text = capture_rxraw(radio, cfg, freq, preset, duration)
-    finally:
-        radio.close()
-
-    runs = parse.hex_to_runs(text)
-    if not runs:
-        print("Nic nezachyceno.")
-        return
-    pick_frame_and_save(cfg, runs, cfg.recraw_arg, cfg.overhead_us,
-                       f"rxraw_{int(time.time())}.sub", raw_text=text)
-
-
-def do_hex_file_to_sub(cfg: Config) -> None:
-    """Offline: uložený syrový hex text (z ručního `rxraw`/`recraw`/`showraw`,
-    třeba přes terminál mimo tenhle nástroj) → najde rámce → .sub → decode."""
-    path = ask("Soubor s hex výpisem", "")
-    if not path or not os.path.exists(path):
-        print("Soubor neexistuje.")
-        return
-    # Tohle je ARGUMENT zadaný recraw/rxraw, ne reálný čas na vzorek — ten je
-    # o režii firmwaru delší (efektivní krok = argument + overhead), na což se
-    # ptá a co necháš doladit společný ocas pick_frame_and_save níže.
-    arg = ask_float("recraw/rxraw argument, jak jsi ho zadal (µs)", cfg.recraw_arg)
-
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        text = f.read()
-    runs = parse.hex_to_runs(text)
-    if not runs:
-        print("V souboru nejsou žádná hex data.")
-        return
-    pick_frame_and_save(cfg, runs, arg, cfg.overhead_us,
-                       f"hexfile_{int(time.time())}.sub", raw_text=text)
-
-
-def do_calibrate(cfg: Config) -> None:
-    """Změří režii firmwaru z jednoho záchytu signálu, který KAT dekóduje."""
-    print("\nKalibrace rozlišení:")
-    print("1) Zachyť fob, který KAT dekóduje (uvidíš protokol a te_short).")
-    print("2) Sem zadej nominální te_short daného protokolu a který běh mu odpovídá.")
-    freq = pick_frequency(cfg)
-    preset = pick_preset(cfg)
-    radio = open_radio(cfg.serial_port, cfg.baud)
-    if radio is None:
-        return
-    try:
-        print("Čekám na signál…")
-        _, runs, report = capture_to_sub(radio, cfg, freq, preset)
-    finally:
-        radio.close()
-    if not runs:
-        print("Nic nezachyceno.")
-        return
-
-    # Histogram délek běhů (ve vzorcích) — ať uživatel pozná ten krátký pulz.
-    hist = collections.Counter(c for _, c in runs)
-    print("\nDélky pulzů (ve vzorcích) → kolikrát se objevily:")
-    for samples, count in sorted(hist.items())[:12]:
-        print(f"  {samples:4d} vzorků  ×{count}")
-
-    short_samples = ask_int("Kolik vzorků měl nejkratší smysluplný pulz",
-                            report["min_run_samples"])
-    nominal = ask_float("Nominální te_short protokolu v µs (z KAT)", 65.0)
-    step = parse.effective_step_us(short_samples, nominal)
-    overhead = parse.overhead_us(step, cfg.recraw_arg)
-    print(f"\nEfektivní krok ≈ {step:.2f} µs → režie ≈ {overhead:.2f} µs "
-          f"(při recraw {cfg.recraw_arg}).")
-    if confirm("Uložit tuto režii do configu?"):
-        cfg.overhead_us = round(overhead, 2)
-        cfg.save()
-        print("Uloženo.")
-
-
-def do_settings(cfg: Config) -> None:
     while True:
-        print(f"""
-Nastavení:
-  1) Port             = {cfg.serial_port}
-  2) Baud             = {cfg.baud}
-  3) Výchozí frekvence= {cfg.freq_mhz} MHz
-  4) Výchozí preset   = {cfg.preset}
-  5) recraw krok (rozlišení) = {cfg.recraw_arg}  → efektivní ~{cfg.effective_step_us:.1f} µs
-  6) Režie (overhead) = {cfg.overhead_us} µs
-  7) playraw krok     = {cfg.playraw_step_us} µs
-  8) buffer_bytes     = {cfg.buffer_bytes}  (z tvého .ino)
-  9) KAT binárka      = {cfg.kat_path}
- 10) work_dir (.sub)  = {cfg.work_dir}
-  0) zpět""")
-        c = ask("Volba", "0")
-        if c == "1":
-            cfg.serial_port = ask("Port", cfg.serial_port)
-        elif c == "2":
-            cfg.baud = ask_int("Baud", cfg.baud)
-        elif c == "3":
-            cfg.freq_mhz = pick_frequency(cfg)
-        elif c == "4":
-            cfg.preset = pick_preset(cfg)
-        elif c == "5":
-            cfg.recraw_arg = ask_int("recraw krok (menší = jemnější)", cfg.recraw_arg)
-        elif c == "6":
-            cfg.overhead_us = ask_float("Režie µs", cfg.overhead_us)
-        elif c == "7":
-            cfg.playraw_step_us = ask_int("playraw krok µs", cfg.playraw_step_us)
-        elif c == "8":
-            cfg.buffer_bytes = ask_int("buffer_bytes", cfg.buffer_bytes)
-        elif c == "9":
-            cfg.kat_path = ask("Cesta ke KAT binárce", cfg.kat_path)
-            v = katcli.version(cfg.kat_path)
-            print(f"  {'OK: ' + v if v else '! nejde spustit — zkontroluj cestu'}")
-        elif c == "10":
-            cfg.work_dir = ask("Složka na .sub", cfg.work_dir)
+        body = [f"Raw dump saved to:\n{raw_path}", ""]
+        if advice:
+            body.append(f"Note: {advice}")
+            body.append("")
+        if suggested is None:
+            body.append("No frame with a carrier was found in this window.")
         else:
-            cfg.save()
-            return
-        cfg.save()
+            body.append(f"{len(frames)} frame group(s) found:")
+            for i, frame in enumerate(frames):
+                mark = " <-- suggested" if i == suggested else ""
+                body.append(f"  {i + 1}. {parse.describe_frame(frame, step)}{mark}")
+
+        actions = []
+        items = []
+        if suggested is not None:
+            items.append(f"Convert frame {suggested + 1} (suggested)")
+            actions.append("suggested")
+            items.append("Choose another frame...")
+            actions.append("choose")
+        items.append("Show raw hex dump")
+        actions.append("show")
+        items.append("Save raw dump only")
+        actions.append("raw")
+        if allow_retry:
+            items.append("Capture again")
+            actions.append("retry")
+        items.append("Discard")
+        actions.append("discard")
+
+        index = ui.menu("Save capture", items, "\n".join(body))
+        if index is None:  # cancel == keep the raw dump, touch nothing else
+            return ("raw", raw_path)
+        action = actions[index]
+
+        if action == "show":
+            ui.textbox("Raw hex dump", str(raw_path))
+            continue
+        if action == "raw":
+            ui.msg("Raw dump kept", f"{raw_path}\n\nImport it later with "
+                                    "\"Import hex dump -> .sub\".")
+            return ("raw", raw_path)
+        if action == "retry":
+            return RETRY
+        if action == "discard":
+            if ui.confirm("Discard", f"Delete the raw dump?\n{raw_path}",
+                          default=False):
+                try:
+                    raw_path.unlink()
+                except OSError:
+                    pass
+                return None
+            continue
+
+        if action == "suggested":
+            chosen = suggested
+        else:  # choose -> stay here until a valid frame is picked
+            while True:
+                body_line = "\n".join(
+                    f"{i + 1}. {parse.describe_frame(frame, step)}"
+                    + ("  (silent - no carrier)" if reports[i]["silent"] else "")
+                    for i, frame in enumerate(frames)
+                )
+                value = ui.ask_int(
+                    "Frame to convert", (suggested or 0) + 1,
+                    lo=1, hi=len(frames),
+                )
+                if value is None:
+                    chosen = None
+                    break
+                if 1 <= value <= len(frames):
+                    if reports[value - 1]["silent"]:
+                        ui.msg(
+                            "Silent frame",
+                            f"Frame {value} contains no carrier (no HIGH run), so "
+                            "it would not decode.\n\nFrames:\n" + body_line,
+                        )
+                        continue
+                    chosen = value - 1
+                    break
+                ui.msg(
+                    "Invalid choice",
+                    f"Pick a number between 1 and {len(frames)}.\n\n{body_line}",
+                )
+            if chosen is None:
+                continue
+
+        path = _save_frame(frames[chosen], cap, cfg, label)
+        if path is not None:
+            return ("saved", path)
+        continue  # cancelled the step prompt -> back to the frame menu
 
 
-def do_inspect() -> None:
-    """Offline: načti .sub a ukaž, jak ho CATSUB čte (bez rádia)."""
-    path = ask("Cesta k .sub", "")
-    if not path or not os.path.exists(path):
-        print("Soubor neexistuje.")
-        return
-    with open(path, "r", encoding="utf-8") as f:
-        freq, preset, pulses = parse.sub_to_pulses(f.read())
-    print(f"Frekvence: {freq} Hz ({freq/1e6:.3f} MHz)")
-    print(f"Preset: {preset}")
-    print(f"Pulzů: {len(pulses)}")
-    if pulses:
-        durs = [d for _, d in pulses]
-        print(f"Délky: min {min(durs)} µs, max {max(durs)} µs")
-        print("Prvních 10:", pulses[:10])
+# --------------------------------- commands ----------------------------------
 
-
-# ─────────────────────────── hlavní smyčka ───────────────────────────
-
-def main() -> int:
-    cfg = Config.load()
+def cmd_capture(session: Session) -> None:
+    cfg = session.cfg
     while True:
-        print(f"""
-═══ CATSUB ═══  (port {cfg.serial_port}, {cfg.freq_mhz} MHz, {cfg.preset})
-  1) Zachytit signál (recraw, okamžitý spouštěč) → .sub
-  2) Zachytit signál (rxraw, časové okno, odolnější) → .sub
-  3) Přehrát .sub → vysílat
-  4) Další kód (KAT) → vyslat
-  5) Hex soubor (ruční rxraw/recraw) → .sub
-  6) Kalibrace rozlišení
-  7) Nastavení
-  8) Prohlédnout .sub (offline)
-  0) Konec""")
-        c = ask("Volba", "0")
-        if c == "1":
-            do_capture(cfg)
-        elif c == "2":
-            do_capture_rxraw(cfg)
-        elif c == "3":
-            do_replay(cfg)
-        elif c == "4":
-            do_emit_next(cfg)
-        elif c == "5":
-            do_hex_file_to_sub(cfg)
-        elif c == "6":
-            do_calibrate(cfg)
-        elif c == "7":
-            do_settings(cfg)
-        elif c == "8":
-            do_inspect()
-        elif c == "0":
-            return 0
+        freq = pick_frequency(cfg)
+        if freq is None:
+            return
+        preset = pick_preset(cfg)
+        if preset is None:
+            return
+        seconds = ui.ask_float("Capture window in seconds", 6.0)
+        if seconds is None or seconds <= 0:
+            return
+        step = ui.ask_int(
+            f"rxraw step in us (Enter = {cfg.rxraw_step_us})", cfg.rxraw_step_us,
+            lo=10, hi=2000,
+        )
+        if step is None:
+            return
+
+        cfg.freq_mhz = float(freq)
+        cfg.preset = preset
+        config.save(cfg)
+
+        ui.msg(
+            "Get ready",
+            f"Confirm, then press and hold the fob button.\n\n"
+            f"Window: {seconds:g} s, {freq:g} MHz, preset {preset}, "
+            f"step {step} us (effective {step + cfg.overhead_us} us).",
+        )
+        try:
+            cap = _run_with_progress(
+                "Capturing", f"{freq:g} MHz, sampling every {step} us ...",
+                float(seconds),
+                lambda: capture.capture(session.radio(), cfg, float(seconds), step),
+            )
+        except RadioError as exc:
+            session.drop()
+            ui.msg("Radio error", str(exc))
+            return
+
+        result = save_frame_interactive(cap, cfg, label="rxraw capture")
+        if result is RETRY:
+            continue
+        return
+
+
+def cmd_import_hex(session: Session) -> None:
+    cfg = session.cfg
+    files = sorted(_work(cfg).glob("*.hex"))
+    items = [path.name for path in files]
+    items.append("Other file or paste hex...")
+    index = ui.menu("Import hex dump", items,
+                    "Turn a saved raw dump into a .sub file.")
+    if index is None:
+        return
+
+    if index == len(files):
+        name = ui.ask("Path to a .hex file (empty = paste text)", "")
+        if name is None:
+            return
+        path = Path(name).expanduser() if name else None
+        if path is not None and path.exists():
+            text = path.read_text(encoding="utf-8", errors="replace")
+        else:
+            text = ui.ask("Paste the hex dump", "")
+            if not text:
+                return
+    else:
+        path = files[index]
+        text = path.read_text(encoding="utf-8", errors="replace")
+
+    payload = capture.hex_payload(text)
+    if not payload:
+        ui.msg("Empty dump", "No hex bytes were found in that file.")
+        return
+    step = ui.ask_int(
+        f"rxraw step the dump was captured with (Enter = {cfg.rxraw_step_us})",
+        cfg.rxraw_step_us, lo=10, hi=2000,
+    )
+    if step is None:
+        return
+
+    runs = parse.hex_to_runs(payload)
+    cap = capture.Capture(
+        runs=runs,
+        frames=parse.split_frames(runs),
+        hex_text=payload,
+        step_us=int(step),
+        seconds=0.0,
+        report=parse.capture_report(runs, cfg.buffer_bytes),
+    )
+    save_frame_interactive(cap, cfg, label=f"import {getattr(path, 'name', 'pasted')}",
+                           allow_retry=False)
+
+
+def cmd_replay(session: Session) -> None:
+    cfg = session.cfg
+    subs = sorted(_work(cfg).glob("*.sub"))
+    items = [path.name for path in subs]
+    items.append("Other path...")
+    index = ui.menu("Replay .sub", items,
+                    "Transmit a .sub file with the CC1101.")
+    if index is None:
+        return
+    if index == len(subs):
+        name = ui.ask("Path to .sub file", "")
+        if not name:
+            return
+        path = Path(name).expanduser()
+    else:
+        path = subs[index]
+    if not path.exists():
+        ui.msg("Missing file", str(path))
+        return
+
+    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        plan = replay.tx_plan(text, cfg)
+    except Exception as exc:
+        ui.msg("Cannot read .sub", f"{path.name}: {exc}")
+        return
+
+    body = (
+        f"File: {path.name}\n"
+        f"{plan.freq_hz / 1e6:g} MHz, preset {plan.preset_key}\n"
+        f"{plan.pulses} pulses -> {plan.bits} bits -> {plan.bytes_total} bytes\n"
+        f"{len(plan.chunks)} addraw chunk(s), {plan.duration_ms:.1f} ms\n"
+        f"playraw step {cfg.playraw_step_us} us"
+    )
+    if not ui.confirm("Transmit", body + "\n\nSend it now?"):
+        return
+    try:
+        replay.transmit(session.radio(), cfg, text)
+    except RadioError as exc:
+        session.drop()
+        ui.msg("Radio error", str(exc))
+        return
+    ui.msg("Sent", f"{plan.pulses} pulses transmitted from {path.name}.")
+
+
+def cmd_calibrate(session: Session) -> None:
+    """Measure the real sampling step from a fob signal KAT can decode."""
+    cfg = session.cfg
+    ui.msg(
+        "Calibrate timing",
+        "Use a fob whose protocol KAT already decodes.\n\n"
+        "1. Press and hold it during the capture.\n"
+        "2. Enter the short pulse length of that protocol.\n"
+        "CATSUB then derives the real sampling step from the shortest run.",
+    )
+    seconds = ui.ask_float("Capture window in seconds", 6.0)
+    if seconds is None or seconds <= 0:
+        return
+    try:
+        cap = _run_with_progress(
+            "Calibrating", "Press and hold the fob now ...", float(seconds),
+            lambda: capture.capture(session.radio(), cfg, float(seconds)),
+        )
+    except RadioError as exc:
+        session.drop()
+        ui.msg("Radio error", str(exc))
+        return
+    if not cap.usable:
+        ui.msg("No signal", "No carrier was captured. Try again with a longer "
+                            "window and check the frequency/preset.")
+        return
+
+    reports = [parse.frame_report(frame, cap.step_us) for frame in cap.frames]
+    usable = [i for i, rep in enumerate(reports) if not rep["silent"]]
+    best = max(usable, key=lambda i: reports[i]["runs"])
+    shortest = reports[best]["min_run_samples"]
+    nominal = ui.ask_float("Nominal short pulse of that protocol (us)", 320.0)
+    if nominal is None or nominal <= 0:
+        return
+    effective = float(nominal) / max(1, shortest)
+    new_step = int(round(effective - cfg.overhead_us))
+    if new_step < 10:
+        new_step = 10
+    ui.msg(
+        "Result",
+        f"Frame {best + 1}: shortest run = {shortest} sample(s)\n"
+        f"Nominal short pulse = {float(nominal):g} us\n\n"
+        f"Effective step  ~ {effective:.1f} us\n"
+        f"rxraw step      ~ {new_step} us "
+        f"(effective - overhead {cfg.overhead_us:g})\n\n"
+        f"Current rxraw step: {cfg.rxraw_step_us} us",
+    )
+    if not ui.confirm("Save", f"Set rxraw step to {new_step} us?"):
+        return
+    cfg.rxraw_step_us = new_step
+    config.save(cfg)
+    ui.msg("Saved", f"rxraw step = {new_step} us "
+                    f"(effective {new_step + cfg.overhead_us} us).")
+
+
+def cmd_decode(session: Session) -> None:
+    cfg = session.cfg
+    try:  # KAT is optional - the rest of the tool must work without it
+        try:
+            from . import katcli
+        except ImportError:
+            import katcli
+    except Exception as exc:
+        ui.msg("KAT not available", f"Cannot import katcli: {exc}")
+        return
+
+    version = katcli.version(cfg.kat_path)
+    if not version:
+        ui.msg("KAT not found", f"Set the KAT binary path in Settings "
+                                f"(currently {cfg.kat_path!r}).")
+        return
+    subs = sorted(_work(cfg).glob("*.sub"))
+    if not subs:
+        ui.msg("Nothing to decode", "No .sub file in the work directory yet.")
+        return
+    items = [path.name for path in subs] + ["Other path..."]
+    index = ui.menu("Decode with KAT", items, f"KAT: {version}")
+    if index is None:
+        return
+    if index == len(subs):
+        name = ui.ask("Path to .sub file", "")
+        if not name:
+            return
+        path = Path(name).expanduser()
+    else:
+        path = subs[index]
+    if not path.exists():
+        ui.msg("Missing file", str(path))
+        return
+
+    decodes, error = katcli.decode(cfg.kat_path, str(path))
+    if error:
+        ui.msg("KAT error", error)
+        return
+    if not decodes:
+        ui.msg("No match", f"{path.name}: KAT recognised nothing.")
+        return
+    lines = [f"{i + 1}. {item}" for i, item in enumerate(decodes)]
+    ui.msg("Decoded", "\n".join(lines))
+    if not ui.confirm("Emit", "Write the next code with KAT (emit next)?"):
+        return
+    out = path.with_name(path.stem + "_next.sub")
+    ok, message = katcli.emit_next(cfg.kat_path, str(path), str(out))
+    ui.msg("Done" if ok else "Failed", message or str(out))
+
+
+def cmd_settings(session: Session) -> None:
+    cfg = session.cfg
+    labels = [
+        f"Port: {cfg.port}",
+        f"Baud rate: {cfg.baud}",
+        f"Frequency: {cfg.freq_mhz:g} MHz",
+        f"Preset: {cfg.preset}",
+        f"rxraw step: {cfg.rxraw_step_us} us (effective "
+        f"{cfg.rxraw_step_us + cfg.overhead_us} us)",
+        f"Firmware overhead: {cfg.overhead_us} us",
+        f"playraw step: {cfg.playraw_step_us} us",
+        f"Buffer: {cfg.buffer_bytes} bytes / max {cfg.addraw_max_bytes} bytes per addraw",
+        f"KAT binary: {cfg.kat_path}",
+        f"Work directory: {cfg.work_dir}",
+        "Back",
+    ]
+    while True:
+        index = ui.menu("Settings", labels,
+                        f"Stored in {config.CONFIG_PATH}", default=len(labels) - 1)
+        if index is None or index == len(labels) - 1:
+            return
+        if index == 0:
+            value = ui.ask("Serial port", cfg.port)
+            if value:
+                cfg.port = value
+                session.drop()
+        elif index == 1:
+            value = ui.ask_int("Baud rate", cfg.baud, lo=1200, hi=2000000)
+            if value:
+                cfg.baud = value
+                session.drop()
+        elif index == 2:
+            value = pick_frequency(cfg)
+            if value is not None:
+                cfg.freq_mhz = float(value)
+        elif index == 3:
+            value = pick_preset(cfg)
+            if value is not None:
+                cfg.preset = value
+        elif index == 4:
+            value = ui.ask_int("rxraw step in us", cfg.rxraw_step_us, lo=10, hi=2000)
+            if value:
+                cfg.rxraw_step_us = value
+        elif index == 5:
+            value = ui.ask_int("Firmware overhead in us", cfg.overhead_us, lo=0, hi=200)
+            if value is not None and value >= 0:
+                cfg.overhead_us = value
+        elif index == 6:
+            value = ui.ask_int("playraw step in us", cfg.playraw_step_us, lo=10,
+                               hi=2000)
+            if value:
+                cfg.playraw_step_us = value
+        elif index == 7:
+            value = ui.ask_int("RECORDINGBUFFERSIZE (bytes)", cfg.buffer_bytes,
+                               lo=128, hi=8192)
+            if value:
+                cfg.buffer_bytes = value
+            value = ui.ask_int("Max bytes per addraw", cfg.addraw_max_bytes,
+                               lo=8, hi=120)
+            if value:
+                cfg.addraw_max_bytes = value
+        elif index == 8:
+            try:
+                try:
+                    from . import katcli
+                except ImportError:
+                    import katcli
+                current = katcli.version(cfg.kat_path) or "not found"
+            except Exception:
+                current = "not available"
+            value = ui.ask(f"KAT binary path (now: {current})", cfg.kat_path)
+            if value:
+                cfg.kat_path = value
+        elif index == 9:
+            value = ui.ask("Work directory", cfg.work_dir)
+            if value:
+                cfg.work_dir = str(Path(value).expanduser())
+
+        config.save(cfg)
+        labels[0] = f"Port: {cfg.port}"
+        labels[1] = f"Baud rate: {cfg.baud}"
+        labels[2] = f"Frequency: {cfg.freq_mhz:g} MHz"
+        labels[3] = f"Preset: {cfg.preset}"
+        labels[4] = (f"rxraw step: {cfg.rxraw_step_us} us (effective "
+                     f"{cfg.rxraw_step_us + cfg.overhead_us} us)")
+        labels[5] = f"Firmware overhead: {cfg.overhead_us} us"
+        labels[6] = f"playraw step: {cfg.playraw_step_us} us"
+        labels[7] = (f"Buffer: {cfg.buffer_bytes} bytes / max "
+                     f"{cfg.addraw_max_bytes} bytes per addraw")
+        labels[8] = f"KAT binary: {cfg.kat_path}"
+        labels[9] = f"Work directory: {cfg.work_dir}"
+
+
+# ----------------------------------- main ------------------------------------
+
+def main(argv: Optional[list] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cfg = config.load()
+
+    # --ui=whiptail|curses|plain (a flag wins over the config and the env var).
+    forced = next((a.split("=", 1)[1] for a in argv if a.startswith("--ui=")), None)
+    if forced is None:
+        for flag in ("--no-ui", "--plain"):
+            if flag in argv:
+                forced = "plain"
+    if forced:
+        cfg.ui = forced
+    if cfg.ui and cfg.ui != "auto":
+        os.environ["CATSUB_UI"] = cfg.ui
+        ui.reset()
+
+    session = Session(cfg)
+    items = [
+        "Capture (rxraw) -> .sub",
+        "Replay .sub",
+        "Import hex dump -> .sub",
+        "Calibrate timing",
+        "Decode with KAT",
+        "Settings",
+        "Quit",
+    ]
+    handlers = {
+        0: cmd_capture,
+        1: cmd_replay,
+        2: cmd_import_hex,
+        3: cmd_calibrate,
+        4: cmd_decode,
+        5: cmd_settings,
+    }
+    try:
+        while True:
+            body = (
+                f"{cfg.port} @ {cfg.baud} baud\n"
+                f"{cfg.freq_mhz:g} MHz, preset {cfg.preset}, "
+                f"rxraw step {cfg.rxraw_step_us} us "
+                f"(effective {cfg.rxraw_step_us + cfg.overhead_us} us)\n"
+                f"work dir: {cfg.work_dir}\n"
+                f"UI backend: {ui.backend()}"
+            )
+            index = ui.menu("CATSUB - CC1101 <-> KAT", items, body,
+                            default=len(items) - 1)
+            if index is None or index == len(items) - 1:
+                break
+            handler = handlers.get(index)
+            if handler is None:
+                break
+            try:
+                handler(session)
+            except RadioError as exc:
+                session.drop()
+                ui.msg("Radio error", str(exc))
+            except KeyboardInterrupt:
+                break
+            except Exception as exc:  # keep the menu alive
+                ui.msg("Error", f"{type(exc).__name__}: {exc}")
+    finally:
+        session.close()
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        print()
-        sys.exit(0)
+    sys.exit(main())

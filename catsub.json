@@ -3,11 +3,12 @@
   "baud": 115200,
   "buffer_bytes": 1024,
   "addraw_max_bytes": 60,
-  "recraw_arg": 65,
+  "rxraw_step_us": 65,
   "overhead_us": 13.0,
   "playraw_step_us": 100,
   "freq_mhz": 433.92,
   "preset": "OOK650",
   "kat_path": "kat",
-  "work_dir": "captures"
+  "work_dir": "captures",
+  "ui": "auto"
 }

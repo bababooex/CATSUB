@@ -1,56 +1,78 @@
-"""Směr PŘEHRÁNÍ: .sub → bity → addraw/playraw → CC1101.
+"""Transmit direction: .sub -> pulses -> bits -> addraw chunks -> playraw.
 
-Z presetu v .sub odvodí modulaci a nastaví CC1101, naplní buffer přes
-addraw (po ≤60 bajtech, s výplňovým bajtem vepředu) a vyšle playraw.
-Vysílání je fyzický RF přenos — volající (cli) se ptá na potvrzení.
+The CC1101 in async mode just plays back a bit stream, so a .sub file is turned
+into one bit per `playraw_step_us`, packed MSB-first into bytes, uploaded with
+`addraw` (in chunks that fit the firmware buffer) and transmitted by `playraw`.
 """
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from dataclasses import dataclass, field
+from typing import List, Optional
 
-from . import parse
-from .config import Config
-from .presets import DEFAULT_FSK_PRESET, DEFAULT_OOK_PRESET, PRESETS, preset_for_sub
+try:  # package import
+    from . import capture, parse, presets
+except ImportError:  # flat import
+    import capture  # type: ignore
+    import parse  # type: ignore
+    import presets  # type: ignore
 
 
-def build_tx_plan(sub_text: str, cfg: Config) -> Tuple[int, str, List[str], dict]:
-    """Z .sub připraví vše pro vysílání, BEZ dotyku rádia.
+@dataclass
+class TxPlan:
+    freq_hz: int
+    preset_name: Optional[str]
+    preset_key: str
+    pulses: int
+    bits: int
+    duration_us: int = 0
+    chunks: List[str] = field(default_factory=list)
 
-    Vrací (frekvence MHz, klíč presetu, kousky pro addraw, info).
-    Čisté, testovatelné offline."""
-    freq_hz, preset_sub, pulses = parse.sub_to_pulses(sub_text)
-    key = preset_for_sub(preset_sub)
-    if key is None:
-        # Neznámý/chybějící preset: zvol OOK/FSK podle toho, co umíme.
-        key = DEFAULT_OOK_PRESET
+    @property
+    def bytes_total(self) -> int:
+        return sum(len(chunk) // 2 for chunk in self.chunks)
+
+    @property
+    def duration_ms(self) -> float:
+        return self.duration_us / 1000.0
+
+    def summary(self) -> str:
+        preset = self.preset_key or "?"
+        return (f"{self.freq_hz / 1e6:g} MHz, preset {preset}, "
+                f"{self.bits} bits / {self.bytes_total} bytes in {len(self.chunks)} chunk(s)")
+
+
+def tx_plan(sub_text: str, cfg) -> TxPlan:
+    """Turn .sub text into the exact payload that will be uploaded."""
+    freq_hz, preset_name, pulses = parse.sub_to_pulses(sub_text)
+    if not pulses:
+        raise ValueError("The .sub file contains no RAW_Data to transmit.")
     bits = parse.pulses_to_bits(pulses, cfg.playraw_step_us)
-    tx_bytes = parse.build_tx_bytes(bits)
+    tx_bytes = parse.build_tx_bytes(bits, filler_bytes=1)
     chunks = parse.bytes_to_addraw_chunks(tx_bytes, cfg.addraw_max_bytes)
-    info = {
-        "freq_mhz": freq_hz / 1_000_000,
-        "preset_sub": preset_sub,
-        "pulses": len(pulses),
-        "tx_bytes": len(tx_bytes),
-        "fits_buffer": len(tx_bytes) <= cfg.buffer_bytes,
-        "buffer_bytes": cfg.buffer_bytes,
-    }
-    return freq_hz, key, chunks, info
+    plan = TxPlan(
+        freq_hz=freq_hz or int(round(cfg.freq_mhz * 1e6)),
+        preset_name=preset_name,
+        preset_key=presets.preset_for_sub(preset_name) or cfg.preset,
+        pulses=len(pulses),
+        bits=len(bits),
+        duration_us=sum(duration for _, duration in pulses),
+        chunks=chunks,
+    )
+    return plan
 
 
-def configure_tx(radio, freq_mhz: float, preset_key: str) -> None:
-    p = PRESETS[preset_key]
-    radio.cmd(f"setmodulation {p['mod']}")
-    radio.cmd(f"setmhz {freq_mhz}")
-    if p["dev_khz"] is not None:
-        radio.cmd(f"setdeviation {p['dev_khz']}")
-
-
-def send(radio, cfg: Config, freq_hz: int, preset_key: str,
-         chunks: List[str]) -> None:
-    """Naplní buffer a vyšle. Předpokládá, že volající už potvrdil přenos."""
-    configure_tx(radio, freq_hz / 1_000_000, preset_key)
-    radio.cmd("flush")
-    for chunk in chunks:
-        radio.cmd(f"addraw {chunk}")
-    radio.cmd(f"playraw {cfg.playraw_step_us}")
+def transmit(radio, cfg, sub_text: str) -> TxPlan:
+    """Upload the plan and fire it once with playraw."""
+    plan = tx_plan(sub_text, cfg)
+    capture.configure_tx(radio, plan.freq_hz / 1e6, plan.preset_key)
+    for index, chunk in enumerate(plan.chunks, 1):
+        answer = radio.cmd(f"addraw {chunk}", idle=0.3, timeout=5.0)
+        low = answer.lower()
+        if "error" in low or "unknown" in low:
+            raise RuntimeError(
+                f"Firmware rejected addraw chunk {index}/{len(plan.chunks)}: "
+                f"{answer.strip().splitlines()[-1] if answer.strip() else 'no answer'}"
+            )
+    radio.cmd(f"playraw {cfg.playraw_step_us}", idle=1.0, timeout=10.0)
+    return plan

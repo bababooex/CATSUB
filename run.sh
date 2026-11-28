@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Spouštěč CATSUB menu. Funguje na PC i v Termuxu.
+# CATSUB menu launcher. Works on a PC and in Termux.
 set -e
-cd "$(dirname "$0")/.."   # do nadřazené složky, ať je balíček catsub na cestě
+cd "$(dirname "$0")"
 PY="$(command -v python3 || command -v python || true)"
 if [ -z "$PY" ]; then
-    echo "Nenašel jsem python3 ani python." >&2
+    echo "Neither python3 nor python found." >&2
     exit 1
 fi
-exec "$PY" -m catsub.cli "$@"
+exec "$PY" cli.py "$@"

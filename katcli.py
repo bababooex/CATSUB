@@ -1,11 +1,12 @@
-"""Napojení na hotovou binárku KAT přes subprocess.
+"""Thin subprocess bridge to the finished KAT binary.
 
-Záměrně NEreimplementuje logiku KAT (dekodéry, encodery, kryptografii) — jen
-volá `kat` jako externí program a čte jeho výstup. KAT je mozek, catsub ruce.
+Deliberately does NOT reimplement KAT logic (decoders, encoders, crypto) - it only
+calls `kat` as an external program and parses its output. KAT is the brain,
+catsub is the hands.
 
-Používá dva headless příkazy KAT:
-  - `kat --decode <file>`   → co signál je (protokol, serial, counter…)
-  - `kat --emit-next <file> -o <out> [--button b]` → další rolling kód jako .sub
+Two headless KAT commands are used:
+  - `kat --decode <file>`                        -> what the signal is (protocol, serial, counter...)
+  - `kat --emit-next <file> -o <out> [--button b]` -> next rolling code as .sub
 """
 
 from __future__ import annotations
@@ -15,13 +16,13 @@ from typing import List, Optional, Tuple
 
 
 class Decode:
-    """Jeden dekód z `kat --decode` (jeden řádek výstupu)."""
+    """One decode from `kat --decode` (one line of its output)."""
 
     def __init__(self, protocol: str, source: str, freq_hz: int, detail: str):
-        self.protocol = protocol      # "Kia V0", "Honda Static", …
+        self.protocol = protocol      # "Kia V0", "Honda Static", ...
         self.source = source          # "raw" / "key" / "am" / "fm"
         self.freq_hz = freq_hz
-        self.detail = detail          # "data=…/… sn= btn= cnt= crc= tx="
+        self.detail = detail          # "data=.../... sn= btn= cnt= crc= tx="
 
     def __str__(self) -> str:
         return f"{self.protocol}  [{self.detail}]" if self.detail else self.protocol
@@ -32,7 +33,7 @@ def _run(kat_path: str, args: List[str], timeout: float = 60.0) -> subprocess.Co
 
 
 def version(kat_path: str) -> Optional[str]:
-    """Verze KAT, nebo None když binárka nejde spustit (test nastavení)."""
+    """KAT version, or None when the binary cannot be run (settings self-test)."""
     try:
         proc = _run(kat_path, ["--version"], timeout=10.0)
     except (OSError, subprocess.SubprocessError):
@@ -41,10 +42,10 @@ def version(kat_path: str) -> Optional[str]:
 
 
 def decode(kat_path: str, path: str) -> Tuple[List[Decode], Optional[str]]:
-    """`kat --decode <path>` → (seznam dekódů, chyba | None).
+    """`kat --decode <path>` -> (list of decodes, error | None).
 
-    Prázdný seznam bez chyby = KAT nic nedekódoval (pak nemá cenu generovat
-    další kód). Výstupní formát KAT (viz src/headless.rs):
+    Empty list without an error means KAT decoded nothing (then generating the
+    next code makes no sense). KAT output format (see src/headless.rs):
         <file> | <freq Hz> | <source> | <protocol> | x<n> | <detail>
         <file> | <freq Hz> | <source> | (none)
         <file> | error: <message>
@@ -52,9 +53,9 @@ def decode(kat_path: str, path: str) -> Tuple[List[Decode], Optional[str]]:
     try:
         proc = _run(kat_path, ["--decode", path])
     except FileNotFoundError:
-        return [], f"KAT binárka nenalezena: {kat_path} (nastav kat_path v menu → Nastavení)"
+        return [], f"KAT binary not found: {kat_path} (set kat_path in menu -> Settings)"
     except (OSError, subprocess.SubprocessError) as e:
-        return [], f"KAT --decode selhal: {e}"
+        return [], f"KAT --decode failed: {e}"
 
     decodes: List[Decode] = []
     for line in proc.stdout.splitlines():
@@ -62,7 +63,7 @@ def decode(kat_path: str, path: str) -> Tuple[List[Decode], Optional[str]]:
         if len(parts) >= 2 and parts[1].startswith("error:"):
             return [], parts[1]
         if len(parts) >= 4 and parts[3] == "(none)":
-            continue  # tento zdroj (raw/am/fm) nic nedal
+            continue  # this source (raw/am/fm) gave nothing
         if len(parts) >= 4:
             freq_tok = parts[1].split()[0] if parts[1] else "0"
             try:
@@ -75,18 +76,19 @@ def decode(kat_path: str, path: str) -> Tuple[List[Decode], Optional[str]]:
 
 
 def emit_next(kat_path: str, source: str, out_path: str, button: Optional[str] = None) -> Tuple[bool, str]:
-    """`kat --emit-next <source> -o <out> [--button b]` → (úspěch, hláška).
+    """`kat --emit-next <source> -o <out> [--button b]` -> (ok, message).
 
-    `button`: název příkazu (lock/unlock/trunk/panic) nebo nativní kód (3, 0x0A)."""
+    `button`: command name (lock/unlock/trunk/panic) or a native code (3, 0x0A)."""
     args = ["--emit-next", source, "-o", out_path]
     if button:
         args += ["--button", button]
     try:
         proc = _run(kat_path, args)
     except FileNotFoundError:
-        return False, f"KAT binárka nenalezena: {kat_path} (nastav kat_path v menu → Nastavení)"
+        return False, f"KAT binary not found: {kat_path}"
     except (OSError, subprocess.SubprocessError) as e:
-        return False, f"KAT --emit-next selhal: {e}"
-    if proc.returncode == 0:
-        return True, proc.stdout.strip()
-    return False, (proc.stderr.strip() or proc.stdout.strip() or "KAT --emit-next selhalo")
+        return False, f"KAT --emit-next failed: {e}"
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip().splitlines()
+        return False, err[-1] if err else f"exit code {proc.returncode}"
+    return True, proc.stdout.strip()

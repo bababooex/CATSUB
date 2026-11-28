@@ -1,147 +1,132 @@
-"""Tenká obálka nad sériovou linkou k cc1101-tool.
+"""Thin pyserial wrapper around the cc1101-tool firmware.
 
-pyserial se importuje až tady a líně, aby parse.py a offline testy fungovaly
-bez něj. Firmware čte příkazy ukončené novým řádkem (115200 baud) a odpovídá
-textem; recraw blokuje, dokud nedetekuje signál.
+pyserial is imported lazily inside `open()` so `parse.py`, the `.sub` writer and
+the offline tests work on a machine without it. The firmware reads
+newline-terminated commands at 115200 baud and answers on the same port.
+
+Only two primitives are needed now that recraw is gone:
+  - `cmd()`           send one command, collect its output until the port goes
+                      quiet (or the timeout expires),
+  - `read_rxraw_for()` send `rxraw <step>` and keep reading for the requested
+                      number of seconds, returning everything that arrived.
 """
 
 from __future__ import annotations
 
-import sys
 import time
-from typing import Optional
+from typing import List, Optional
+
+
+class RadioError(RuntimeError):
+    """Serial port problem reported in a way the menu can print."""
 
 
 class Radio:
-    def __init__(self, port: str, baud: int = 115200, timeout: float = 0.3):
+    """One serial link to the Arduino running cc1101-tool."""
+
+    def __init__(self, port: str, baud: int = 115200, timeout: float = 3.0):
+        self.port = port
+        self.baud = baud
+        self.timeout = timeout
+        self._ser = None
+
+    # ------------------------------ lifecycle ------------------------------
+
+    def open(self) -> "Radio":
+        if self._ser is not None:
+            return self
         try:
-            import serial  # pyserial
-        except ImportError as e:
-            raise RuntimeError(
-                f"pyserial není v tomto interpretu ({sys.executable}). "
-                f"Nainstaluj ho pro něj: {sys.executable} -m pip install pyserial"
-            ) from e
-        self._serial = serial
-        self.ser = serial.Serial(port, baud, timeout=timeout)
-        # cc1101-tool se po otevření portu resetuje (DTR) — dej mu chvíli.
-        time.sleep(2.0)
-        self._drain()
-
-    # ── nízká úroveň ──
-
-    def _drain(self) -> str:
-        """Přečte vše, co je právě na lince."""
-        out = []
-        while True:
-            chunk = self.ser.read(4096)
-            if not chunk:
-                break
-            out.append(chunk.decode("ascii", errors="replace"))
-        return "".join(out)
-
-    def cmd(self, line: str, settle: float = 0.15) -> str:
-        """Pošle příkaz a vrátí krátkou odpověď (pro rychlé příkazy)."""
-        self.ser.reset_input_buffer()
-        # Jen LF, ne CRLF: firmware bere obojí jako konec řádku zvlášť, ale
-        # "rxraw"/"recraw" po spuštění kontrolují Serial.available() jako
-        # podmínku konce — zbylý druhý znak z CRLF by to spustilo okamžitě.
-        self.ser.write((line + "\n").encode("ascii"))
-        self.ser.flush()
-        time.sleep(settle)
-        return self._drain()
-
-    def cmd_until_idle(self, line: str, idle_s: float = 0.6,
-                       max_wait_s: float = 30.0) -> str:
-        """Pošle příkaz a čte, dokud linka `idle_s` sekund mlčí, nebo do
-        `max_wait_s`. Pro recraw (čeká na signál) a showraw (dlouhý výpis)."""
-        self.ser.reset_input_buffer()
-        # Jen LF, ne CRLF: firmware bere obojí jako konec řádku zvlášť, ale
-        # "rxraw"/"recraw" po spuštění kontrolují Serial.available() jako
-        # podmínku konce — zbylý druhý znak z CRLF by to spustilo okamžitě.
-        self.ser.write((line + "\n").encode("ascii"))
-        self.ser.flush()
-        out = []
-        start = time.time()
-        last = start
-        while True:
-            chunk = self.ser.read(4096)
-            now = time.time()
-            if chunk:
-                out.append(chunk.decode("ascii", errors="replace"))
-                last = now
-            else:
-                if out and (now - last) >= idle_s:
-                    break
-                if (now - start) >= max_wait_s:
-                    break
-        return "".join(out)
-
-    def cmd_until_marker(self, line: str, marker: str, max_wait_s: float = 30.0) -> str:
-        """Pošle příkaz a čte, dokud se v odpovědi neobjeví `marker` (doslovný
-        text), nebo do `max_wait_s`. Na rozdíl od `cmd_until_idle` nebere
-        ticho jako „hotovo" — správné pro `recraw`, které po spuštění může
-        dlouho (neurčitě) mlčet, než přijde skutečný spouštěč (stisk fobu);
-        to ticho není konec příkazu, jen čekání."""
-        self.ser.reset_input_buffer()
-        # Jen LF, ne CRLF: firmware bere obojí jako konec řádku zvlášť, ale
-        # "rxraw"/"recraw" po spuštění kontrolují Serial.available() jako
-        # podmínku konce — zbylý druhý znak z CRLF by to spustilo okamžitě.
-        self.ser.write((line + "\n").encode("ascii"))
-        self.ser.flush()
-        out = []
-        start = time.time()
-        while True:
-            chunk = self.ser.read(4096)
-            if chunk:
-                out.append(chunk.decode("ascii", errors="replace"))
-                if marker in "".join(out):
-                    break
-            if (time.time() - start) >= max_wait_s:
-                break
-        return "".join(out)
-
-    def read_rxraw_for(self, arg: int, seconds: float) -> str:
-        """Pošle `rxraw <arg>`, sbírá výstup `seconds` sekund BEZ přerušení
-        (žádný trigger, žádná race condition s časováním stisku fobu), pak
-        pošle stop znak (rxraw ukončí smyčku na `Serial.available()`, viz
-        firmware) a dočte zbytek — hlášku a poslední rozpracovaný buffer."""
-        self.ser.reset_input_buffer()
-        self.ser.write(f"rxraw {arg}\n".encode("ascii"))  # jen LF, viz výše
-        self.ser.flush()
-        chunks = []
-        start = time.time()
-        while time.time() - start < seconds:
-            data = self.ser.read(4096)
-            if data:
-                chunks.append(data.decode("ascii", errors="replace"))
-        # Stop znak: firmware `rxraw` smyčku ukončuje na `while (!Serial.available())`.
-        self.ser.write(b"\n")
-        self.ser.flush()
-        time.sleep(0.3)
-        while True:
-            data = self.ser.read(4096)
-            if not data:
-                break
-            chunks.append(data.decode("ascii", errors="replace"))
-        return "".join(chunks)
-
-    def close(self) -> None:
+            import serial  # lazy: offline use must not need pyserial
+        except ImportError as exc:
+            raise RadioError(
+                "pyserial is not installed - run: pip install pyserial"
+            ) from exc
         try:
-            self.ser.close()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def __enter__(self) -> "Radio":
+            self._ser = serial.Serial(self.port, self.baud, timeout=0.05)
+        except Exception as exc:  # serial.SerialException and friends
+            raise RadioError(f"Cannot open {self.port}: {exc}") from exc
+        # Drop whatever the Arduino printed while booting.
+        self._drain(0.3)
         return self
 
-    def __exit__(self, *exc) -> None:
+    def close(self) -> None:
+        if self._ser is not None:
+            try:
+                self._ser.close()
+            finally:
+                self._ser = None
+
+    def __enter__(self) -> "Radio":
+        return self.open()
+
+    def __exit__(self, *exc_info) -> None:
         self.close()
 
+    # ------------------------------ internals -----------------------------
 
-def open_radio(port: str, baud: int = 115200) -> Optional[Radio]:
-    """Otevře rádio, nebo vrátí None a vypíše proč (bez pádu programu)."""
-    try:
-        return Radio(port, baud)
-    except Exception as e:  # noqa: BLE001
-        print(f"Nelze otevřít {port}: {e}")
-        return None
+    def _drain(self, seconds: float) -> str:
+        """Read and discard for a fixed time; returns what was read."""
+        if self._ser is None:
+            raise RadioError("Serial port is not open")
+        end = time.time() + seconds
+        out: List[str] = []
+        while time.time() < end:
+            chunk = self._ser.readline()
+            if chunk:
+                out.append(chunk.decode("utf-8", "replace"))
+        return "".join(out)
+
+    def _read_until_quiet(self, idle: float = 0.4,
+                          timeout: Optional[float] = None) -> str:
+        """Collect lines until the port has been silent for `idle` seconds."""
+        if self._ser is None:
+            raise RadioError("Serial port is not open")
+        deadline = time.time() + (timeout if timeout is not None else self.timeout)
+        last_data = time.time()
+        out: List[str] = []
+        while time.time() < deadline:
+            chunk = self._ser.readline()
+            if chunk:
+                out.append(chunk.decode("utf-8", "replace"))
+                last_data = time.time()
+            elif time.time() - last_data > idle:
+                break
+        return "".join(out)
+
+    # ------------------------------ commands ------------------------------
+
+    def cmd(self, command: str, timeout: Optional[float] = None,
+            idle: float = 0.4) -> str:
+        """Send one command and return its output (echo line included)."""
+        if self._ser is None:
+            raise RadioError("Serial port is not open")
+        try:
+            self._ser.write((command.strip() + "\n").encode("ascii"))
+            self._ser.flush()
+        except Exception as exc:
+            raise RadioError(f"Write failed on {self.port}: {exc}") from exc
+        return self._read_until_quiet(idle=idle, timeout=timeout)
+
+    def read_rxraw_for(self, step_us: int, seconds: float) -> str:
+        """Start `rxraw <step_us>` and read for `seconds` (+ a small margin).
+
+        The firmware samples GDO0 in the background and streams the samples as
+        hex bytes, so we simply listen for the whole window and return the raw
+        text; the caller extracts and decodes the hex payload.
+        """
+        if self._ser is None:
+            raise RadioError("Serial port is not open")
+        try:
+            self._ser.write(f"rxraw {int(step_us)}\n".encode("ascii"))
+            self._ser.flush()
+        except Exception as exc:
+            raise RadioError(f"Write failed on {self.port}: {exc}") from exc
+        end = time.time() + max(0.1, seconds)
+        out: List[str] = []
+        while time.time() < end:
+            chunk = self._ser.readline()
+            if chunk:
+                out.append(chunk.decode("utf-8", "replace"))
+        # Let the tail of the last line arrive.
+        out.append(self._drain(0.2))
+        return "".join(out)

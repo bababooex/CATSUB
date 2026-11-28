@@ -1,63 +1,92 @@
-"""Směr ZACHYCENÍ: CC1101 → hex → pulzy → .sub.
+"""Capture pipeline: configure the CC1101, sample GDO0, cut the signal into frames.
 
-Nastaví CC1101 podle presetu a frekvence, spustí recraw (jeden burst po
-detekci signálu), přečte showraw, převede na pulzy a složí .sub text.
-Rádio (serialio.Radio) je parametr, aby šel capture testovat i s atrapou.
+`recraw` is gone on purpose. One `rxraw <step_us>` window for a fixed number of
+seconds is all we need: the firmware streams one bit per sample and the frame
+boundaries are found afterwards by `parse.split_frames`. That makes a capture a
+plain time window (no trigger to miss), so a weak or late fob press can still be
+saved, re-inspected or retried instead of being thrown away.
 """
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from dataclasses import dataclass, field
+from typing import List, Optional
 
-from . import parse
-from .config import Config
-from .presets import PRESETS
+try:  # package import (python -m catsub.cli)
+    from . import parse, presets
+except ImportError:  # flat import (python catsub/cli.py)
+    import parse  # type: ignore
+    import presets  # type: ignore
+
+
+@dataclass
+class Capture:
+    """Everything produced by one rxraw window."""
+    runs: list
+    frames: List[list]
+    hex_text: str
+    step_us: int
+    seconds: float
+    report: dict = field(default_factory=dict)
+
+    @property
+    def usable(self) -> bool:
+        """True when at least one frame contains a HIGH run (a real signal)."""
+        return any(any(level for level, _ in frame) for frame in self.frames)
 
 
 def configure_rx(radio, freq_mhz: float, preset_key: str) -> None:
-    """Pošle CC1101 modulaci, frekvenci, odchylku (jen FSK) a šířku filtru."""
-    p = PRESETS[preset_key]
-    radio.cmd(f"setmodulation {p['mod']}")
-    radio.cmd(f"setmhz {freq_mhz}")
-    if p["dev_khz"] is not None:
-        radio.cmd(f"setdeviation {p['dev_khz']}")
-    radio.cmd(f"setrxbw {p['rxbw_khz']}")
+    """Tune the radio for reception with the given preset."""
+    preset = presets.PRESETS.get(preset_key) or presets.PRESETS[presets.DEFAULT_OOK_PRESET]
+    radio.cmd(f"setmhz {freq_mhz:g}", idle=0.2)
+    radio.cmd(f"setmodulation {preset['mod']}", idle=0.2)
+    if preset["dev_khz"] is not None:
+        radio.cmd(f"setdeviation {preset['dev_khz']:g}", idle=0.2)
+    if preset.get("rxbw_khz"):
+        radio.cmd(f"setrxbw {preset['rxbw_khz']:g}", idle=0.2)
 
 
-def capture_raw(radio, cfg: Config, max_wait_s: float = 30.0) -> str:
-    """Spustí recraw (čeká na signál) a vrátí syrový výpis showraw.
-
-    `recraw` po spuštění nejdřív vytiskne jen "Waiting for radio signal..." a
-    pak může dlouho mlčet, než přijde skutečný stisk — to ticho NENÍ konec
-    příkazu. Čekáme proto na doslovnou hlášku firmwaru ("Recording RAW data
-    complete"), ne na "ticho = hotovo" (`cmd_until_idle` by tu uťalo čekání
-    po ~1 s, dávno před reálným stiskem, a `showraw` by se poslal na
-    Arduino, které ještě pořád čeká uvnitř recraw — výsledek by byl
-    nesmyslný, vytažený z textu hlášek, ne ze skutečného záznamu)."""
-    radio.cmd("flush")
-    radio.cmd_until_marker(f"recraw {cfg.recraw_arg}", "complete", max_wait_s=max_wait_s)
-    return radio.cmd_until_idle("showraw", max_wait_s=10.0)
-
-
-def capture_rxraw(radio, cfg: Config, freq_mhz: float, preset_key: str,
-                  duration_s: float) -> str:
-    """Zachycení bez trigger race condition: `rxraw` sbírá `duration_s` sekund
-    bez ohledu na to, kdy přesně přijde signál (stiskni fob kdykoliv v tom
-    okně). Vrací SUROVÝ nasbíraný hex text — může obsahovat víc opakování i
-    useknuté rámce na hranicích vnitřních bufferů firmwaru; na výběr čistého
-    rámce slouží `parse.split_frames` (viz cli.py)."""
+def configure_tx(radio, freq_mhz: float, preset_key: str) -> None:
+    """Same tuning, but the transmit step is done by the caller (playraw)."""
     configure_rx(radio, freq_mhz, preset_key)
-    return radio.read_rxraw_for(cfg.recraw_arg, duration_s)
 
 
-def capture_to_sub(radio, cfg: Config, freq_mhz: float, preset_key: str,
-                   max_wait_s: float = 30.0) -> Tuple[str, List[parse.Run], dict]:
-    """Celý řetězec zachycení → (text .sub, běhy, report rozlišení)."""
-    configure_rx(radio, freq_mhz, preset_key)
-    raw = capture_raw(radio, cfg, max_wait_s=max_wait_s)
-    runs = parse.hex_to_runs(raw)
-    report = parse.capture_report(runs, cfg.buffer_bytes)
-    pulses = parse.runs_to_pulses(runs, cfg.effective_step_us)
-    sub_name = PRESETS[preset_key]["sub"]
-    sub_text = parse.pulses_to_sub(pulses, int(freq_mhz * 1_000_000), sub_name)
-    return sub_text, runs, report
+# Lines the firmware echoes back that are not sample data.
+_ECHO_HINTS = ("rxraw", "showraw", "complete", "ok", "error", "unknown")
+
+
+def hex_payload(text: str) -> str:
+    """Keep only the hex sample lines of an rxraw/showraw answer.
+
+    The first lines of the answer echo the command (`rxraw 70`) and the firmware
+    prints status words; those contain characters that are valid hex digits
+    (`70`, `ee`, `c0`), so they must be dropped before decoding.
+    """
+    kept: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip().strip(">").strip()
+        if not line:
+            continue
+        low = line.lower()
+        if any(hint in low for hint in _ECHO_HINTS):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def capture(radio, cfg, seconds: float, step_us: Optional[int] = None) -> Capture:
+    """One rxraw time window -> runs -> frames -> report."""
+    step = int(step_us if step_us is not None else cfg.rxraw_step_us)
+    configure_rx(radio, cfg.freq_mhz, cfg.preset)
+    text = radio.read_rxraw_for(step, seconds)
+    payload = hex_payload(text)
+    runs = parse.hex_to_runs(payload)
+    frames = parse.split_frames(runs)
+    return Capture(
+        runs=runs,
+        frames=frames,
+        hex_text=payload,
+        step_us=step,
+        seconds=seconds,
+        report=parse.capture_report(runs, cfg.buffer_bytes),
+    )
