@@ -1,42 +1,41 @@
-"""Jádro CATSUB: čisté funkce bez hardwaru, plně testovatelné offline.
+"""CATSUB core: pure functions, no hardware, fully testable offline.
 
-Překládají mezi třemi světy:
-  - hex výpis z CC1101 (příkaz `showraw` firmwaru cc1101-tool),
-  - pulzy = seznam (level, délka v µs) = společný mezijazyk,
-  - Flipper `.sub` RAW formát, který načítá KAT přes `:load`.
+Translates between three worlds:
+  - the hex dump from the CC1101 (`showraw` / `rxraw` of the cc1101-tool firmware),
+  - pulses = list of (level, duration in us) = the shared intermediate form,
+  - the Flipper `.sub` RAW format that KAT reads.
 
-Žádné importy mimo standardní knihovnu, aby šlo vše spustit a otestovat
-kdekoliv (Termux, PC) bez připojeného Arduina a bez pyserial.
+Standard library only, so everything runs anywhere (Termux, PC) without an
+Arduino attached and without pyserial.
 
-Konvence (ověřeno ve zdrojích KAT a ve sketchi cc1101-tool):
-  - recraw ukládá vzorky GDO0 do bajtů MSB-first (smyčka j=7..0), takže
-    první vzorek je nejvyšší bit prvního bajtu.
-  - V `.sub` RAW_Data je kladná hodnota HIGH, záporná LOW, |hodnota| = µs
-    (src/export/flipper.rs::parse_sub).
-  - playraw přeskakuje bajt na indexu 0, proto se před data vkládá jeden
-    výplňový bajt.
-  - Bity do addraw se balí také MSB-first.
+Conventions (verified against the KAT sources and the cc1101-tool sketch):
+  - rxraw stores GDO0 samples MSB-first (loop j=7..0), so the first sample is
+    the most significant bit of the first byte.
+  - In `.sub` RAW_Data a positive value is HIGH, a negative one is LOW and
+    |value| is the duration in us (src/export/flipper.rs::parse_sub).
+  - playraw skips the byte at index 0, hence one filler byte in front of data.
+  - Bits for addraw are packed MSB-first as well.
 """
 
 from __future__ import annotations
 
 import re
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
-# Pulz: (True = HIGH / nosná zapnutá, False = LOW, délka v µs).
+# Pulse: (True = HIGH / carrier on, False = LOW, duration in us).
 Pulse = Tuple[bool, int]
-# Běh (run): (úroveň, počet vzorků) — nezávislý na časovém kroku.
+# Run: (level, number of samples) - independent of the sampling step.
 Run = Tuple[bool, int]
 
 
-# ─────────────────────────── hex → vzorky ───────────────────────────
+# ------------------------------ hex -> samples ------------------------------
 
 def _iter_bytes(hex_str: str):
-    """Vytáhne bajty z výpisu `showraw`.
+    """Yield bytes from a `showraw`-style dump.
 
-    Zvládne mezerami oddělené bajty ("AB CD"), čárky i souvislý řetězec
-    ("ABCD..."). Tokeny liché délky (poškozený výpis) přeskočí, ať jeden
-    chybný znak nerozhodí celý zbytek.
+    Handles space separated bytes ("AB CD"), commas and one long string
+    ("ABCD..."). Tokens with an odd length (damaged dump) are skipped so a
+    single bad character cannot shift the whole rest.
     """
     for tok in re.split(r"[^0-9A-Fa-f]+", hex_str):
         if not tok or len(tok) % 2 == 1:
@@ -46,13 +45,14 @@ def _iter_bytes(hex_str: str):
 
 
 def hex_to_runs(hex_str: str) -> List[Run]:
-    """Hex výpis → seznam běhů (úroveň, počet vzorků), MSB-first.
+    """Hex dump -> list of runs (level, sample count), MSB-first.
 
-    Běhy jsou záměrně bez časového kroku: na nich stojí adaptivní ladění
-    rozlišení i kalibrace (viz report / effective_step_us)."""
+    Runs are deliberately time-free: resolution tuning and calibration are
+    built on them (see capture_report / effective_step_us).
+    """
     runs: List[Run] = []
     for byte in _iter_bytes(hex_str):
-        for k in range(7, -1, -1):  # MSB-first: bit 7 je nejstarší vzorek
+        for k in range(7, -1, -1):  # MSB-first: bit 7 is the oldest sample
             level = bool((byte >> k) & 1)
             if runs and runs[-1][0] == level:
                 runs[-1] = (level, runs[-1][1] + 1)
@@ -62,25 +62,26 @@ def hex_to_runs(hex_str: str) -> List[Run]:
 
 
 def runs_to_pulses(runs: List[Run], step_us: float) -> List[Pulse]:
-    """Běhy × efektivní krok → pulzy v µs (zaokrouhlené na celé µs)."""
+    """Runs x effective step -> pulses in us (rounded to whole us)."""
     return [(level, int(round(count * step_us))) for level, count in runs]
 
 
 def hex_to_pulses(hex_str: str, step_us: float) -> List[Pulse]:
-    """Zkratka hex → pulzy pro daný efektivní krok vzorkování."""
+    """Shortcut: hex -> pulses for a given effective sampling step."""
     return runs_to_pulses(hex_to_runs(hex_str), step_us)
 
 
 def split_frames(runs: List[Run], min_gap_samples: int = 400) -> List[List[Run]]:
-    """Rozdělí dlouhý proud běhů (např. z `rxraw`, víc stisků/opakování za sebou)
-    na jednotlivé rámce: hranice je LOW běh dlouhý aspoň `min_gap_samples`
-    vzorků (ticho mezi přenosy). Krátké LOW mezery uvnitř rámce (mezery mezi
-    bity) hranici netvoří. Prázdné/čistě tiché úseky se zahodí.
+    """Split one long run stream (e.g. from `rxraw`, several presses in a row)
+    into individual frames: a boundary is a LOW run at least `min_gap_samples`
+    long (silence between transmissions). Short LOW gaps inside a frame (bit
+    gaps) do not split. Empty / fully silent slices are dropped.
 
-    Výchozí 400 vzorků (~28 ms při ~70 µs/vzorek) je zvoleno tak, aby
-    nesplietlo protokolovou hlavičku s tichem mezi opakováními — např. CAME
-    má vlastní úvodní LOW pulz dlouhý 16–76× TE_SHORT (320 µs), tedy až
-    ~24 ms; skutečné ticho mezi stisky bývá řádově stovky ms až sekundy."""
+    The default of 400 samples (~28 ms at ~70 us per sample) is chosen so that
+    a protocol header is not mistaken for silence between repeats - e.g. CAME
+    has its own leading LOW pulse of 16-76 x TE_SHORT (320 us), i.e. up to
+    ~24 ms, while real silence between presses is hundreds of ms to seconds.
+    """
     frames: List[List[Run]] = []
     current: List[Run] = []
     for level, count in runs:
@@ -95,17 +96,46 @@ def split_frames(runs: List[Run], min_gap_samples: int = 400) -> List[List[Run]]
     return frames
 
 
-# ─────────────────────────── pulzy → .sub ───────────────────────────
+def frame_report(frame: List[Run], step_us: float) -> dict:
+    """Summary of one frame, used to suggest a usable frame and to explain
+    why a capture is bad."""
+    high = [c for level, c in frame if level]
+    low = [c for level, c in frame if not level]
+    total = sum(c for _, c in frame)
+    return {
+        "runs": len(frame),
+        "high_runs": len(high),
+        "low_runs": len(low),
+        "min_run_samples": min((c for _, c in frame), default=0),
+        "max_run_samples": max((c for _, c in frame), default=0),
+        "total_samples": total,
+        "duration_us": int(round(total * step_us)),
+        # A frame with no carrier at all is noise / a silent window.
+        "silent": not high,
+    }
 
-RAW_VALUES_PER_LINE = 512  # jako KAT (src/export/flipper.rs)
+
+def describe_frame(frame: List[Run], step_us: float) -> str:
+    """One-line human readable description of a frame."""
+    rep = frame_report(frame, step_us)
+    if rep["silent"]:
+        return "silent (no carrier)"
+    return (f"{rep['runs']} runs, {rep['duration_us'] / 1000:.1f} ms, "
+            f"shortest {rep['min_run_samples']} sample(s)")
+
+
+# ------------------------------ pulses -> .sub ------------------------------
+
+RAW_VALUES_PER_LINE = 512  # same as KAT (src/export/flipper.rs)
 
 
 def pulses_to_sub(pulses: List[Pulse], freq_hz: int, preset_sub_name: str) -> str:
-    """Pulzy → text Flipper `.sub` RAW, který KAT načte přes `:load`.
+    """Pulses -> Flipper `.sub` RAW text that KAT can load.
 
-    `preset_sub_name` je plný řetězec presetu (např.
-    "FuriHalSubGhzPresetOok650Async") — rozhoduje, zda KAT pustí AM, nebo
-    FM dekodéry (src/app/files.rs)."""
+    `preset_sub_name` is the full preset string (e.g.
+    "FuriHalSubGhzPresetOok650Async") - it decides whether KAT runs AM or FM
+    decoders (src/app/files.rs).
+    """
     values = [dur if level else -dur for level, dur in pulses]
     lines = [
         "Filetype: Flipper SubGhz RAW File",
@@ -120,13 +150,14 @@ def pulses_to_sub(pulses: List[Pulse], freq_hz: int, preset_sub_name: str) -> st
     return "\n".join(lines) + "\n"
 
 
-def sub_to_pulses(text: str) -> Tuple[int, "str | None", List[Pulse]]:
-    """Text `.sub` → (frekvence Hz, název presetu | None, pulzy).
+def sub_to_pulses(text: str) -> Tuple[int, Optional[str], List[Pulse]]:
+    """`.sub` text -> (frequency Hz, preset name or None, pulses).
 
-    Shovívavé jako parser KAT: chybějící Frequency = 433.92 MHz, chybějící
-    Preset = None, čárky v RAW_Data se tolerují."""
+    Lenient like the KAT parser: a missing Frequency means 433.92 MHz, a
+    missing Preset means None, commas inside RAW_Data are tolerated.
+    """
     freq_hz = 433_920_000
-    preset: "str | None" = None
+    preset: Optional[str] = None
     raw: List[int] = []
     for line in text.splitlines():
         line = line.strip()
@@ -149,11 +180,11 @@ def sub_to_pulses(text: str) -> Tuple[int, "str | None", List[Pulse]]:
     return freq_hz, preset, pulses
 
 
-# ─────────────────────────── pulzy → TX (addraw/playraw) ───────────────────────────
+# ------------------------------ pulses -> TX -------------------------------
 
 def pulses_to_bits(pulses: List[Pulse], step_us: float) -> List[int]:
-    """Pulzy → bitstream pro vysílání: každý pulz = round(délka/krok) bitů
-    dané úrovně (minimálně 1), kde 1 = HIGH, 0 = LOW."""
+    """Pulses -> bitstream for transmission: each pulse becomes
+    round(duration / step) bits of its level (at least 1), 1 = HIGH, 0 = LOW."""
     bits: List[int] = []
     for level, dur in pulses:
         n = max(1, int(round(dur / step_us)))
@@ -162,7 +193,7 @@ def pulses_to_bits(pulses: List[Pulse], step_us: float) -> List[int]:
 
 
 def bits_to_bytes(bits: List[int]) -> List[int]:
-    """Zabalí bity MSB-first do bajtů; poslední bajt doplní nulami (LOW)."""
+    """Pack bits MSB-first into bytes; pad the last byte with zeros (LOW)."""
     out: List[int] = []
     for i in range(0, len(bits), 8):
         chunk = bits[i:i + 8]
@@ -175,15 +206,15 @@ def bits_to_bytes(bits: List[int]) -> List[int]:
 
 
 def build_tx_bytes(bits: List[int], filler_bytes: int = 1) -> List[int]:
-    """Bajty pro buffer CC1101: vpředu `filler_bytes` výplňových bajtů,
-    protože playraw přeskakuje bajt na indexu 0."""
+    """Bytes for the CC1101 buffer: `filler_bytes` filler bytes in front,
+    because playraw skips the byte at index 0."""
     return [0x00] * filler_bytes + bits_to_bytes(bits)
 
 
 def bytes_to_addraw_chunks(tx_bytes: List[int], max_bytes: int = 60) -> List[str]:
-    """Rozdělí TX bajty na kousky ≤ max_bytes a vrátí je jako souvislý
-    velký hex ("AABBCC") pro příkaz `addraw`. Limit 60 plyne z BUF_LENGTH
-    128 ve sketchi: "addraw " (7) + 120 hex znaků < 128."""
+    """Split TX bytes into chunks of at most `max_bytes` and return them as
+    continuous hex ("AABBCC") for the `addraw` command. The 60 byte limit comes
+    from BUF_LENGTH 128 in the sketch: "addraw " (7) + 120 hex chars < 128."""
     chunks: List[str] = []
     for i in range(0, len(tx_bytes), max_bytes):
         part = tx_bytes[i:i + max_bytes]
@@ -191,24 +222,24 @@ def bytes_to_addraw_chunks(tx_bytes: List[int], max_bytes: int = 60) -> List[str
     return chunks
 
 
-# ─────────────────────────── kalibrace a report rozlišení ───────────────────────────
+# ------------------------ calibration and resolution ------------------------
 
 def effective_step_us(short_run_samples: int, nominal_short_us: float) -> float:
-    """Efektivní krok z jednoho záchytu signálu, který KAT dekódoval:
-    nejkratší stavební prvek protokolu (nominální te_short v µs) dělený
-    počtem vzorků, které tentýž pulz ve výpisu zabral."""
+    """Effective step derived from one capture of a signal that KAT decoded:
+    the shortest building block of the protocol (nominal te_short in us)
+    divided by the number of samples that same pulse took in the dump."""
     if short_run_samples <= 0:
-        raise ValueError("short_run_samples musí být > 0")
+        raise ValueError("short_run_samples must be > 0")
     return nominal_short_us / short_run_samples
 
 
-def overhead_us(effective_step: float, recraw_arg: float) -> float:
-    """Režie firmwaru: efektivní_krok = recraw_arg + režie."""
-    return effective_step - recraw_arg
+def overhead_us(effective_step: float, rxraw_step: float) -> float:
+    """Firmware behaviour: effective_step = rxraw_step + overhead."""
+    return effective_step - rxraw_step
 
 
 def capture_report(runs: List[Run], buffer_bytes: int) -> dict:
-    """Shrnutí záchytu pro adaptivní ladění rozlišení."""
+    """Capture summary used for adaptive resolution tuning."""
     max_samples = buffer_bytes * 8
     total = sum(c for _, c in runs)
     min_run = min((c for _, c in runs), default=0)
@@ -217,18 +248,18 @@ def capture_report(runs: List[Run], buffer_bytes: int) -> dict:
         "total_samples": total,
         "max_samples": max_samples,
         "min_run_samples": min_run,
-        # Blízko konce bufferu ⇒ signál mohl být uříznutý.
+        # Close to the end of the buffer => the signal may have been cut off.
         "saturated": total >= max_samples - 8,
     }
 
 
 def denoise_runs(runs: List[Run], min_samples: int = 2) -> List[Run]:
-    """Odstraní krátké šumové zákmity (běhy kratší než `min_samples` vzorků)
-    a spojí sousední běhy zpět — ty jsou díky střídání úrovní vždy stejná
-    úroveň jako před zákmitem. Užitečné na slabším signálu, kde se mezi
-    dvě poloviny jednoho reálného pulzu vloudí jednovzorkový šumový hrot a
-    rozdělí ho (typický projev: `capture_report`/`resolution_advice` hlásí
-    "nejkratší běh 1 vzorek" i v jinak čistém, dlouhém rámci)."""
+    """Drop very short noise spikes (runs shorter than `min_samples` samples)
+    and merge the two neighbouring runs back together - with alternating levels
+    they always share the level of the run before the spike. Useful on a weak
+    signal where a one-sample spike splits a real pulse in half (typical
+    symptom: capture_report / resolution_advice reporting a "shortest run of
+    1 sample" even in an otherwise clean, long frame)."""
     out = list(runs)
     changed = True
     while changed:
@@ -242,14 +273,16 @@ def denoise_runs(runs: List[Run], min_samples: int = 2) -> List[Run]:
     return out
 
 
-def resolution_advice(report: dict, min_good_samples: int = 4) -> "str | None":
-    """Rada k rozlišení z reportu, nebo None když je vše v pořádku."""
-    if report["runs"] == 0:
-        return "Nezachyceno nic (prázdný buffer) — zkontroluj frekvenci, rxbw a sílu signálu."
-    if report["saturated"]:
-        return ("Buffer naběhl na konec — signál je nejspíš uříznutý. "
-                "Zvětši recraw krok (hrubší rozlišení), ať se rámec vejde.")
+def resolution_advice(report: dict, min_good_samples: int = 3) -> Optional[str]:
+    """English hint on how to improve the capture, or None when it looks fine."""
+    if report.get("runs", 0) == 0:
+        return ("No signal captured - check the frequency and preset, press the "
+                "fob during the capture window and try a longer window.")
+    if report.get("saturated"):
+        return ("The buffer filled up, so the frame is probably cut off. Use a "
+                "shorter window or a larger rxraw step (in us).")
     if report["min_run_samples"] < min_good_samples:
-        return (f"Nejkratší pulz má jen {report['min_run_samples']} vzorků — "
-                "rozlišení je hrubé. Zmenši recraw krok a zmáčkni fob znovu.")
+        return (f"The shortest run is only {report['min_run_samples']} sample(s) - "
+                "the resolution is coarse. Decrease the rxraw step and press the "
+                "fob again.")
     return None

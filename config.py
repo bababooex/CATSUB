@@ -1,69 +1,98 @@
-"""Konfigurace CATSUB — konstanty závislé na HW/firmwaru a uložení do JSON.
+"""CATSUB configuration - hardware/firmware constants persisted to JSON.
 
-Hodnoty, které je nutné ověřit/doladit na tvém Arduinu, jsou nahoře.
-Config se ukládá vedle balíčku do `catsub.json`, aby šel měnit z menu
-i z bashe a přežil restart.
+Values you may need to verify/tune on your Arduino are at the top. The config
+is stored next to the package in `catsub.json` so it survives restarts; old
+(Czech-era) key names are still read so an existing file keeps working.
 """
 
 from __future__ import annotations
 
 import json
-import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any, Dict, Optional
 
-_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "catsub.json")
+CONFIG_PATH = Path(__file__).resolve().parent / "catsub.json"
+
+# Old key names -> current English ones (read-only backward compatibility).
+LEGACY_KEYS = {
+    "serial_port": "port",
+    "recraw_arg": "rxraw_step_us",
+    "recraw_step": "rxraw_step_us",
+    "krok": "rxraw_step_us",
+    "freq": "freq_mhz",
+    "frekvence": "freq_mhz",
+    "preset_key": "preset",
+    "rezie": "overhead_us",
+    "kat": "kat_path",
+    "adresar": "work_dir",
+}
 
 
 @dataclass
 class Config:
-    # ── Sériový port ──
-    # Windows: "COM3"; Linux/PC: "/dev/ttyUSB0"; Termux: "/dev/ttyUSB0".
-    serial_port: str = "/dev/ttyUSB0"
+    port: str = "/dev/ttyUSB0"
     baud: int = 115200
-
-    # ── Pevné vlastnosti firmwaru (z tvých #define, verze pro Arduino Nano) ──
-    buffer_bytes: int = 1024     # RECORDINGBUFFERSIZE → 8192 vzorků
-    addraw_max_bytes: int = 60   # z BUF_LENGTH 128
-
-    # ── Časové rozlišení (jediné, co se kalibruje) ──
-    # efektivní_krok = recraw_arg + overhead_us
-    recraw_arg: int = 5          # výchozí jemné rozlišení; laditelné v menu
-    overhead_us: float = 10.0    # PLACEHOLDER — změř přes volbu Kalibrace
-    playraw_step_us: int = 100   # krok při vysílání (addraw/playraw)
-
-    # ── Výchozí RF volby ──
     freq_mhz: float = 433.92
     preset: str = "OOK650"
-
-    # ── Napojení na KAT (volá se binárka, nereimplementuje se logika) ──
-    # "kat" (na PATH) nebo cesta k buildu, např. "target/release/kat".
+    # Sampling step handed to the firmware `rxraw` command (us).
+    rxraw_step_us: int = 70
+    # Firmware sampling overhead: effective step = rxraw_step_us + overhead_us.
+    overhead_us: int = 12
+    # Step used when transmitting with playraw (us).
+    playraw_step_us: int = 70
+    # Max bytes per addraw command (BUF_LENGTH 128 in the sketch).
+    addraw_max_bytes: int = 60
+    # RECORDINGBUFFERSIZE of the sketch, in bytes.
+    buffer_bytes: int = 1024
+    # UI backend: auto | whiptail | curses | plain (see ui.py).
+    ui: str = "auto"
     kat_path: str = "kat"
-    # Složka na .sub soubory (zachycení i vygenerované další kódy).
-    work_dir: str = "captures"
+    work_dir: str = str(Path.home() / "catsub-captures")
 
     @property
     def effective_step_us(self) -> float:
-        """Reálný krok vzorkování pro aktuální recraw_arg."""
-        return self.recraw_arg + self.overhead_us
+        """Step the samples really represent: rxraw step plus firmware overhead."""
+        return float(self.rxraw_step_us + self.overhead_us)
 
-    @property
-    def max_capture_ms(self) -> float:
-        """Nejdelší záznam, který se vejde do bufferu, v ms."""
-        return self.buffer_bytes * 8 * self.effective_step_us / 1000.0
 
-    def save(self) -> None:
-        with open(_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(asdict(self), f, indent=2, ensure_ascii=False)
+def load(path: Optional[Path] = None) -> Config:
+    """Read the JSON config (missing file or bad values fall back to defaults)."""
+    cfg = Config()
+    p = Path(path) if path else CONFIG_PATH
+    if not p.exists():
+        return cfg
+    try:
+        data: Dict[str, Any] = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(data, dict):
+        return cfg
 
-    @classmethod
-    def load(cls) -> "Config":
-        if not os.path.exists(_CONFIG_PATH):
-            return cls()
+    for old, new in LEGACY_KEYS.items():
+        if old in data and new not in data:
+            data[new] = data[old]
+
+    known = {f.name: f.type for f in fields(Config)}
+    for key, value in data.items():
+        if key not in known:
+            continue
+        current = getattr(cfg, key)
         try:
-            with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return cls()
-        # Vezmi jen známá pole, ať starý/ručně upravený soubor nespadne.
-        known = {k: v for k, v in data.items() if k in cls().__dict__}
-        return cls(**known)
+            if isinstance(current, int) and not isinstance(current, bool):
+                setattr(cfg, key, int(value))
+            elif isinstance(current, float):
+                setattr(cfg, key, float(value))
+            else:
+                setattr(cfg, key, str(value))
+        except (TypeError, ValueError):
+            pass
+    return cfg
+
+
+def save(cfg: Config, path: Optional[Path] = None) -> Path:
+    """Write the config as UTF-8 JSON; returns the path written."""
+    p = Path(path) if path else CONFIG_PATH
+    p.write_text(json.dumps(asdict(cfg), indent=2, ensure_ascii=False) + "\n",
+                 encoding="utf-8")
+    return p

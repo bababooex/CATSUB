@@ -1,77 +1,67 @@
-"""Samostatná analýza syrového hex výpisu z recraw/rxraw/showraw.
+#!/usr/bin/env python3
+"""Offline analysis of a raw hex dump (no hardware, no pyserial).
 
-Spusť u sebe (má to pyserial prostředí, Python tam funguje):
-    python3 analyze_capture.py capture.txt
+Feed it a `.hex` file written by the capture flow (or any `showraw` dump pasted
+into a text file) and it splits the recording into frames, reports how good the
+resolution is and suggests which frame to convert.
 
-Vstup: textový soubor s hex výpisem (klidně i s okolním textem/promptem,
-nehexové znaky se ignorují). Vypíše:
-  - celkový počet vzorků,
-  - detekované rámce (oddělené dlouhou mezerou ticha) a jejich délku,
-  - mezery mezi rámci,
-  - nejkratší "běh" (run) v rámci ve vzorcích — ukazatel, jestli krok stačí.
+Usage:
+    python analyze_capture.py dump.hex [--step 10] [--buffer 1024]
+
+Everything here just wraps parse.py, so the numbers match what the capture
+flow would tell you.
 """
-import re
+
+from __future__ import annotations
+
+import argparse
+import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-def hex_to_runs(text):
-    runs = []
-    for tok in re.split(r"[^0-9A-Fa-f]+", text):
-        if not tok or len(tok) % 2 == 1:
-            continue
-        for i in range(0, len(tok), 2):
-            byte = int(tok[i:i + 2], 16)
-            for k in range(7, -1, -1):
-                level = bool((byte >> k) & 1)
-                if runs and runs[-1][0] == level:
-                    runs[-1] = (level, runs[-1][1] + 1)
-                else:
-                    runs.append([level, 1])
-    return runs
+import parse  # noqa: E402
 
 
-def find_frames(runs, min_gap_samples=40):
-    """Rámce = úseky mezi LOW běhy delšími než min_gap_samples."""
-    frames = []
-    current = []
-    for level, count in runs:
-        if not level and count >= min_gap_samples:
-            if current:
-                frames.append(current)
-                current = []
-        else:
-            current.append((level, count))
-    if current:
-        frames.append(current)
-    return frames
-
-
-def main():
-    if len(sys.argv) < 2:
-        print("Použití: python3 analyze_capture.py <soubor.txt> [step_us]")
-        return
-    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+def load_hex(path: str) -> str:
+    """Read a dump and keep only hex digits (comments, `showraw` noise, newlines)."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
         text = f.read()
-    step_us = float(sys.argv[2]) if len(sys.argv) > 2 else 65.0
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    return "".join("".join(ln.split()) for ln in lines)
 
-    runs = hex_to_runs(text)
-    total_samples = sum(c for _, c in runs)
-    print(f"Celkem vzorků: {total_samples} (~{total_samples*step_us/1000:.0f} ms při kroku {step_us} µs)")
-    print(f"Celkem běhů (runs): {len(runs)}")
 
-    frames = find_frames(runs)
-    print(f"\nDetekováno rámců (oddělených tichem >=40 vzorků): {len(frames)}")
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Analyse a raw CC1101 hex dump offline.")
+    ap.add_argument("path", help="hex dump file")
+    ap.add_argument("--step", type=float, default=10.0, help="sampling step in us (default 10)")
+    ap.add_argument("--buffer", type=int, default=1024, help="RECORDINGBUFFERSIZE of your firmware")
+    ap.add_argument("--min-gap", type=int, default=400, help="gap in samples that splits frames")
+    args = ap.parse_args(argv)
+
+    hex_text = load_hex(args.path)
+    if not hex_text:
+        print("No hex data in the file.")
+        return 1
+
+    runs = parse.hex_to_runs(hex_text)
+    samples = sum(c for _, c in runs)
+    report = parse.capture_report(runs, args.buffer)
+    frames = parse.split_frames(runs, args.min_gap)
+
+    print(f"File:    {args.path}")
+    print(f"Samples: {samples} ({samples * args.step:.1f} ms)")
+    print(f"Frames:  {len(frames)}")
+    used = 100.0 * report["total_samples"] / report["max_samples"] if report["max_samples"] else 0
+    print(f"Buffer:  {used:.0f} % of {report['max_samples']} samples")
+    advice = parse.resolution_advice(report)
+    if advice:
+        print(f"Advice:  {advice}")
+
     for i, frame in enumerate(frames, 1):
-        samples = sum(c for _, c in frame)
-        shortest = min((c for _, c in frame), default=0)
-        print(f"  Rámec {i}: {len(frame)} běhů, {samples} vzorků "
-              f"(~{samples*step_us:.0f} µs), nejkratší běh {shortest} vzorků")
-
-    # Mezery mezi rámci (čas od konce jednoho rámce po trigger dalšího)
-    if len(frames) > 1:
-        print("\nTip: pokud se délky a poměry rámců mezi sebou podobají, je zachyceno "
-              "víc opakování stejného stisku — to je u VAG očekávané chování.")
+        print(f"\nFrame {i}: {parse.describe_frame(frame, args.step)}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
