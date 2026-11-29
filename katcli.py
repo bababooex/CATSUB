@@ -6,7 +6,7 @@ catsub is the hands.
 
 Two headless KAT commands are used:
   - `kat --decode <file>`                        -> what the signal is (protocol, serial, counter...)
-  - `kat --emit-next <file> -o <out> [--button b]` -> next rolling code as .sub
+  - `kat --emit-next <file> -o <out> [--button b]` -> next rolling code as .sub - not implemented yet, requires mod of KAT directly
 """
 
 from __future__ import annotations
