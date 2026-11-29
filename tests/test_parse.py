@@ -108,6 +108,7 @@ class FakeCap:
         self.step_us = step_us
         self.seconds = 2.0
         self.hex_text = "FF00" * 8
+        self.freq_mhz = 433.92
         self.report = parse.capture_report(self.runs, 1024)
 
     @property
