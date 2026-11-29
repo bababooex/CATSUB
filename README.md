@@ -21,47 +21,6 @@ menu. See **Limits** below.
 - **Resolution calibration**: measures the firmware's sampling overhead from one capture KAT can decode, with an optional cross-check against a second (te_long) reference value so a bad estimate on one anchor does not get saved silently.
 - **Adaptive tuning**: after a capture it tells you whether to make the step finer or coarser.
 
-## What was fixed in 0.2
-
-**1. "It never tells me when to press the fob."**
-The capture used to start the moment the progress box appeared, while you were
-still reading it. Now the UI owns the timing:
-
-```
-== Get ready ==
-   Press and hold the fob button down for the WHOLE window.
-   After you press OK a 3 s countdown starts. Start pressing when it says GO.
-
-   PRESS AND HOLD THE FOB BUTTON NOW  in  2.4s   [####----------------]
-   PRESS AND HOLD THE FOB BUTTON NOW  in  0.1s   [##################--]
-   RECORDING   5.6s left  [-------------------#]
-```
-
-`rxraw` is written at the exact moment the countdown hits zero (`ui.progress`
-fires `on_lead_end`, which starts the worker thread, which writes the command),
-and the bar switches to "RECORDING" only then. Calibration uses the same flow.
-The countdown length is `press_lead_s` in Settings.
-
-**2. "Show me every frame that was found, not just a suggestion."**
-After `rxraw` the whole catalogue is listed - and it is the same list the frame
-chooser uses:
-
-```
-Frames found: 17
-   1) 266 runs, 2331 samples (~166.4 ms), shortest run 1 sample
-   2) 269 runs, 2385 samples (~170.3 ms), shortest run 1 sample  <- most frequent length (likely a pure repetition)
-   3) 319 runs, 3664 samples (~261.6 ms), shortest run 1 sample
-   4) 255 runs, 2385 samples (~170.3 ms), shortest run 1 sample  <- most frequent length (likely a pure repetition)
-   ...
-  17) 61 runs, 435 samples (~31.1 ms), shortest run 1 sample
-```
-
-The marker follows the most frequent frame length (a clean repetition), which
-is what the suggested frame is picked from. Frames made of a single run are
-noise blips: they are listed but never suggested. Noise spikes are removed
-before the numbers are computed, so the "shortest run is 1 sample" warning only
-appears when the resolution really is too coarse.
-
 ## UI
 
 One API (`ui.py`), three interchangeable backends picked at runtime:
