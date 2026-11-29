@@ -2,7 +2,7 @@
 
 Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://github.com/mcore1976/cc1101-tool), Arduino Nano build) and the **KAT** tool, via Flipper `.sub` files.
 
-It changes neither KAT nor the firmware. Everything goes through files: a captured signal is saved as `.sub` and you open it in KAT with `:load`. Runs on a PC and in Termux on a phone.
+It changes neither KAT nor the firmware. Everything goes through files: a captured signal is saved as `.sub` and you open it in KAT with `:load`.
 
 **Decode-only for now.** Transmitting (`Replay .sub`, `kat --emit-next`) is taken out of
 the menu until `playraw`'s own timing is calibrated the same way the receive side
