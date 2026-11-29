@@ -55,7 +55,7 @@ Force one with `CATSUB_UI=whiptail|curses|plain`; otherwise the best available i
 bash run.sh
 ```
 
-or from the repository root:
+or from inside `catsub2/`:
 
 ```bash
 python cli.py

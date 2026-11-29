@@ -62,7 +62,8 @@ def _write(cfg, name: str, text: str) -> Path:
     path = Path(name)
     if not path.is_absolute():
         path = _work(cfg) / name
-    path.write_text(text, encoding="utf-8", newline="\n")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
     return path
 
 
