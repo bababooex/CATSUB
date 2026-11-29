@@ -1026,11 +1026,10 @@ def cmd_decode(session: Session) -> None:
         return
     lines = [f"{i + 1}. {item}" for i, item in enumerate(decodes)]
     ui.msg("Decoded", "\n".join(lines))
-    if not ui.confirm("Emit", "Write the next code with KAT (emit next)?"):
-        return
-    out = path.with_name(path.stem + "_next.sub")
-    ok, message = katcli.emit_next(cfg.kat_path, str(path), str(out))
-    ui.msg("Done" if ok else "Failed", message or str(out))
+    # emit-next deliberately left out here: it generates the next rolling
+    # code for TRANSMISSION, which is out of scope while this build is
+    # decode-only (playraw's own timing isn't calibrated yet - see main()'s
+    # item list). katcli.emit_next still exists and works on its own.
 
 
 def _settings_rows(cfg) -> List[str]:
@@ -1186,10 +1185,14 @@ def main(argv: Optional[list] = None) -> int:
         ui.reset()
 
     session = Session(cfg)
+    # Decode-only for now: TX (Replay .sub / emit-next) is taken out of the
+    # menu until playraw's own timing is calibrated the same way rxraw's is -
+    # right now a replayed .sub comes out with scattered, wrong pulse widths
+    # (see cmd_replay/parse.pulses_to_tx_bytes, still in the code but
+    # unreachable from here on purpose).
     items = [
         "Capture (rxraw) -> .sub",
         "Capture (recraw, single trigger) -> .sub",
-        "Replay .sub",
         "Import hex dump -> .sub",
         "Calibrate timing",
         "Decode with KAT",
@@ -1199,11 +1202,10 @@ def main(argv: Optional[list] = None) -> int:
     handlers = {
         0: cmd_capture,
         1: cmd_capture_recraw,
-        2: cmd_replay,
-        3: cmd_import_hex,
-        4: cmd_calibrate,
-        5: cmd_decode,
-        6: cmd_settings,
+        2: cmd_import_hex,
+        3: cmd_calibrate,
+        4: cmd_decode,
+        5: cmd_settings,
     }
     try:
         while True:
