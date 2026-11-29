@@ -18,6 +18,8 @@ from typing import List, Optional, Tuple
 class Decode:
     """One decode from `kat --decode` (one line of its output)."""
 
+    __slots__ = ("protocol", "source", "freq_hz", "detail")
+
     def __init__(self, protocol: str, source: str, freq_hz: int, detail: str):
         self.protocol = protocol      # "Kia V0", "Honda Static", ...
         self.source = source          # "raw" / "key" / "am" / "fm"
@@ -27,9 +29,13 @@ class Decode:
     def __str__(self) -> str:
         return f"{self.protocol}  [{self.detail}]" if self.detail else self.protocol
 
+    def __repr__(self) -> str:
+        return f"Decode({self.protocol!r}, {self.source!r}, {self.freq_hz}, {self.detail!r})"
+
 
 def _run(kat_path: str, args: List[str], timeout: float = 60.0) -> subprocess.CompletedProcess:
-    return subprocess.run([kat_path, *args], capture_output=True, text=True, timeout=timeout)
+    return subprocess.run([kat_path, *args], capture_output=True, text=True,
+                          timeout=timeout)
 
 
 def version(kat_path: str) -> Optional[str]:
@@ -58,24 +64,32 @@ def decode(kat_path: str, path: str) -> Tuple[List[Decode], Optional[str]]:
         return [], f"KAT --decode failed: {e}"
 
     decodes: List[Decode] = []
+    append = decodes.append
     for line in proc.stdout.splitlines():
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) >= 2 and parts[1].startswith("error:"):
-            return [], parts[1]
-        if len(parts) >= 4 and parts[3] == "(none)":
+        # `split("|")` once, no second pass over the fields.
+        parts = line.split("|")
+        if len(parts) < 2:
+            continue
+        second = parts[1].strip()
+        if second.startswith("error:"):
+            return [], second
+        if len(parts) < 4:
+            continue
+        protocol = parts[3].strip()
+        if protocol == "(none)":
             continue  # this source (raw/am/fm) gave nothing
-        if len(parts) >= 4:
-            freq_tok = parts[1].split()[0] if parts[1] else "0"
-            try:
-                freq_hz = int(freq_tok)
-            except ValueError:
-                freq_hz = 0
-            detail = parts[5] if len(parts) > 5 else ""
-            decodes.append(Decode(parts[3], parts[2], freq_hz, detail))
+        freq_token = second.split()[0] if second else "0"
+        try:
+            freq_hz = int(freq_token)
+        except ValueError:
+            freq_hz = 0
+        append(Decode(protocol, parts[2].strip(), freq_hz,
+                      parts[5].strip() if len(parts) > 5 else ""))
     return decodes, None
 
 
-def emit_next(kat_path: str, source: str, out_path: str, button: Optional[str] = None) -> Tuple[bool, str]:
+def emit_next(kat_path: str, source: str, out_path: str,
+              button: Optional[str] = None) -> Tuple[bool, str]:
     """`kat --emit-next <source> -o <out> [--button b]` -> (ok, message).
 
     `button`: command name (lock/unlock/trunk/panic) or a native code (3, 0x0A)."""

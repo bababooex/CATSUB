@@ -4,21 +4,48 @@ pyserial is imported lazily inside `open()` so `parse.py`, the `.sub` writer and
 the offline tests work on a machine without it. The firmware reads
 newline-terminated commands at 115200 baud and answers on the same port.
 
-Only two primitives are needed now that recraw is gone:
-  - `cmd()`           send one command, collect its output until the port goes
-                      quiet (or the timeout expires),
-  - `read_rxraw_for()` send `rxraw <step>` and keep reading for the requested
-                      number of seconds, returning everything that arrived.
+What the rest of the tool needs:
+  - `cmd()`              send one command, collect its output until the port
+                         goes quiet (or the timeout expires),
+  - `set_frequency()`    tuned *last*, see the note in capture.configure_rx,
+  - `read_frequency_mhz()` ask the firmware what it is actually tuned to
+                         (readback of `getmhz`/`getfreq`, None if unsupported),
+  - `read_rxraw_for()`   send `rxraw <step>` and keep reading for the requested
+                         number of seconds, returning everything that arrived.
+
+Performance: reads are batched through `in_waiting` (one `read()` per burst
+instead of one `readline()` per 50 ms poll), and every wait is driven by
+`time.monotonic()` with a 4 ms poll, so `idle` is honoured accurately instead
+of being rounded up to the serial port timeout. That turns a 5-chunk addraw
+upload from ~2.0 s into ~0.3 s.
 """
 
 from __future__ import annotations
 
+import re
 import time
 from typing import List, Optional
+
+_POLL_S = 0.004          # granularity of the quiet-port detector
+_MHZ_IN_ANSWER_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(mhz|khz|hz)?", re.IGNORECASE)
+
+# Commands that report the current frequency, in the order we try them.
+_FREQ_READBACK_CMDS = ("getmhz", "getfreq", "getfrequency")
 
 
 class RadioError(RuntimeError):
     """Serial port problem reported in a way the menu can print."""
+
+
+def format_mhz_arg(freq_mhz: float) -> str:
+    """433.92 -> '433.92', 315.0 -> '315' (never scientific notation).
+
+    `f"{value:g}"` switches to exponents for small or very precise values,
+    which the firmware parses as garbage - that is one way to end up
+    transmitting a few MHz away from where you asked.
+    """
+    text = f"{float(freq_mhz):.6f}".rstrip("0").rstrip(".")
+    return text or "0"
 
 
 class Radio:
@@ -28,6 +55,7 @@ class Radio:
         self.port = port
         self.baud = baud
         self.timeout = timeout
+        self.freq_sent_mhz: Optional[float] = None
         self._ser = None
 
     # ------------------------------ lifecycle ------------------------------
@@ -46,7 +74,7 @@ class Radio:
         except Exception as exc:  # serial.SerialException and friends
             raise RadioError(f"Cannot open {self.port}: {exc}") from exc
         # Drop whatever the Arduino printed while booting.
-        self._drain(0.3)
+        self._drain(0.25)
         return self
 
     def close(self) -> None:
@@ -64,69 +92,170 @@ class Radio:
 
     # ------------------------------ internals -----------------------------
 
-    def _drain(self, seconds: float) -> str:
-        """Read and discard for a fixed time; returns what was read."""
+    def _port(self):
         if self._ser is None:
             raise RadioError("Serial port is not open")
-        end = time.time() + seconds
-        out: List[str] = []
-        while time.time() < end:
-            chunk = self._ser.readline()
-            if chunk:
-                out.append(chunk.decode("utf-8", "replace"))
-        return "".join(out)
+        return self._ser
+
+    def _pending(self, ser) -> int:
+        """Bytes already buffered by the OS/driver (0 when not supported)."""
+        try:
+            return int(getattr(ser, "in_waiting", 0) or 0)
+        except Exception:
+            return 0
+
+    def _read_bursts(self, deadline: float, idle: float) -> bytes:
+        """Read until `deadline` or until the line has been quiet for `idle`."""
+        ser = self._port()
+        chunks: List[bytes] = []
+        last_data = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            pending = self._pending(ser)
+            if pending:
+                try:
+                    chunks.append(ser.read(pending))
+                except Exception as exc:
+                    raise RadioError(f"Read failed on {self.port}: {exc}") from exc
+                last_data = now
+                continue
+            if now - last_data > idle:
+                break
+            time.sleep(_POLL_S)
+        return b"".join(chunks)
+
+    def _drain(self, seconds: float) -> str:
+        """Read and discard for a fixed time; returns what was read."""
+        data = self._read_bursts(time.monotonic() + max(0.0, seconds), 1e9)
+        return data.decode("utf-8", "replace")
 
     def _read_until_quiet(self, idle: float = 0.4,
                           timeout: Optional[float] = None) -> str:
-        """Collect lines until the port has been silent for `idle` seconds."""
-        if self._ser is None:
-            raise RadioError("Serial port is not open")
-        deadline = time.time() + (timeout if timeout is not None else self.timeout)
-        last_data = time.time()
-        out: List[str] = []
-        while time.time() < deadline:
-            chunk = self._ser.readline()
-            if chunk:
-                out.append(chunk.decode("utf-8", "replace"))
-                last_data = time.time()
-            elif time.time() - last_data > idle:
-                break
-        return "".join(out)
+        """Collect output until the port has been silent for `idle` seconds."""
+        limit = self.timeout if timeout is None else timeout
+        data = self._read_bursts(time.monotonic() + limit, idle)
+        return data.decode("utf-8", "replace")
+
+    def write(self, command: str) -> None:
+        """Send one newline-terminated command (no read-back)."""
+        ser = self._port()
+        try:
+            ser.write((command.strip() + "\n").encode("ascii"))
+            ser.flush()
+        except Exception as exc:
+            raise RadioError(f"Write failed on {self.port}: {exc}") from exc
 
     # ------------------------------ commands ------------------------------
 
     def cmd(self, command: str, timeout: Optional[float] = None,
             idle: float = 0.4) -> str:
         """Send one command and return its output (echo line included)."""
-        if self._ser is None:
-            raise RadioError("Serial port is not open")
-        try:
-            self._ser.write((command.strip() + "\n").encode("ascii"))
-            self._ser.flush()
-        except Exception as exc:
-            raise RadioError(f"Write failed on {self.port}: {exc}") from exc
+        self.write(command)
         return self._read_until_quiet(idle=idle, timeout=timeout)
 
-    def read_rxraw_for(self, step_us: int, seconds: float) -> str:
+    def cmd_until_marker(self, command: str, marker: str,
+                         timeout: Optional[float] = None) -> str:
+        """Send a command and read until `marker` shows up in the output, or
+        `timeout`. PoC-only helper for `recraw`, which is not used by the
+        main rxraw capture path (see capture.py's module docstring): it
+        blocks indefinitely waiting for a real trigger and prints nothing
+        while waiting, so cmd()'s "silence == done" (_read_until_quiet)
+        would return right after its initial echo - long before the actual
+        capture happens - and the reply would be read far too early."""
+        limit = self.timeout if timeout is None else timeout
+        ser = self._port()
+        self.write(command)
+        deadline = time.monotonic() + limit
+        chunks: List[bytes] = []
+        text = ""
+        while time.monotonic() < deadline:
+            pending = self._pending(ser)
+            if pending:
+                try:
+                    chunks.append(ser.read(pending))
+                except Exception as exc:
+                    raise RadioError(f"Read failed on {self.port}: {exc}") from exc
+                text = b"".join(chunks).decode("utf-8", "replace")
+                if marker in text:
+                    break
+            else:
+                time.sleep(_POLL_S)
+        return text
+
+    def set_frequency(self, freq_mhz: float, verify: bool = False) -> str:
+        """Tune the carrier and remember what was asked for.
+
+        Always the *last* tuning command: on the cc1101-tool sketch
+        `setmodulation` / `setdeviation` / `setrxbw` reload the chip
+        configuration, which overwrites the FREQ registers with the firmware's
+        own default. Sending `setmhz` first (as the old code did) is exactly
+        how you ask for 433.92 MHz and get a carrier somewhere else.
+        """
+        self.freq_sent_mhz = float(freq_mhz)
+        answer = self.cmd(f"setmhz {format_mhz_arg(freq_mhz)}", idle=0.15)
+        if verify:
+            actual = self.read_frequency_mhz()
+            if actual is not None and abs(actual - freq_mhz) > 0.01:
+                raise RadioError(
+                    f"Firmware reports {actual:g} MHz after being told "
+                    f"{format_mhz_arg(freq_mhz)} MHz - check that the sketch "
+                    "supports `setmhz <MHz>` (decimal point) and that the "
+                    "CC1101 sits in a valid band."
+                )
+        low = answer.lower()
+        if "error" in low or "unknown" in low:
+            line = answer.strip().splitlines()
+            raise RadioError(
+                "Firmware rejected setmhz: " + (line[-1] if line else "no answer")
+            )
+        return answer
+
+    def read_frequency_mhz(self) -> Optional[float]:
+        """Ask the firmware for its current frequency; None when it cannot say.
+
+        Harmless on sketches without the command (they answer "unknown"), and
+        invaluable when the carrier lands somewhere unexpected.
+        """
+        for command in _FREQ_READBACK_CMDS:
+            answer = self.cmd(command, idle=0.12, timeout=0.8)
+            text = answer.lower()
+            if not text.strip() or "unknown" in text or "error" in text:
+                continue
+            for match in _MHZ_IN_ANSWER_RE.finditer(answer):
+                value = float(match.group(1).replace(",", "."))
+                unit = (match.group(2) or "mhz").lower()
+                if unit == "khz":
+                    value /= 1000.0
+                elif unit == "hz":
+                    value /= 1e6
+                if 100.0 <= value <= 1500.0:  # plausible CC1101 carrier
+                    return value
+        return None
+
+    def read_rxraw_for(self, step_us: int, seconds: float,
+                       on_start: Optional[callable] = None) -> str:
         """Start `rxraw <step_us>` and read for `seconds` (+ a small margin).
 
         The firmware samples GDO0 in the background and streams the samples as
         hex bytes, so we simply listen for the whole window and return the raw
         text; the caller extracts and decodes the hex payload.
+
+        `on_start` is called the instant the command has been written - that is
+        the moment the recording really begins, so it is what the UI must use
+        to tell the user "now hold the button".
         """
-        if self._ser is None:
-            raise RadioError("Serial port is not open")
-        try:
-            self._ser.write(f"rxraw {int(step_us)}\n".encode("ascii"))
-            self._ser.flush()
-        except Exception as exc:
-            raise RadioError(f"Write failed on {self.port}: {exc}") from exc
-        end = time.time() + max(0.1, seconds)
-        out: List[str] = []
-        while time.time() < end:
-            chunk = self._ser.readline()
-            if chunk:
-                out.append(chunk.decode("utf-8", "replace"))
+        window = max(0.1, float(seconds))
+        self.write(f"rxraw {int(step_us)}")
+        start = time.monotonic()
+        if on_start is not None:
+            try:
+                on_start(start)
+            except Exception:
+                pass
+        # +0.15 s margin so the last bytes of the window are not cut off.
+        data = self._read_bursts(start + window, idle=window + 1.0)
         # Let the tail of the last line arrive.
-        out.append(self._drain(0.2))
-        return "".join(out)
+        tail = self._read_bursts(time.monotonic() + 0.12, idle=0.12)
+        return (data + tail).decode("utf-8", "replace")

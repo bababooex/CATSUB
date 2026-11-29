@@ -5,13 +5,24 @@ terminal directly:
 
   - ``whiptail``/``dialog`` - the classic dialog boxes (nice in Termux, `pkg
     install whiptail``), used automatically when the binary exists,
-  - ``curses`` - pure Python full-screen menus and input boxes, always available
-    with the standard library, so a graphical menu works even without whiptail,
+  - ``curses`` - pure Python full-screen menus, progress and input boxes, always
+    available with the standard library, so a graphical menu works even without
+    whiptail,
   - ``plain`` - line based prompts, for pipes, logs and ``--no-ui``.
 
 Pick one explicitly with ``CATSUB_UI=whiptail|curses|plain``; otherwise
 autodetection runs once and caches the result. Every function returns ``None``
 when the user cancels (ESC / Cancel / Ctrl-C), which callers treat as "back".
+
+Timing cues
+-----------
+`progress()` is not just a spinner: it takes a `lead_in` (a visible countdown
+*and* the "hold the fob now" cue) and an `on_lead_end` callback that the caller
+uses to start the recording at the very moment the countdown reaches zero. That
+is what makes "press when I tell you" reliable: the UI owns the timing, the
+capture only starts when the countdown says GO. It also stops the moment the
+worker thread is finished (`done` event) instead of sleeping through the whole
+window.
 """
 
 from __future__ import annotations
@@ -21,9 +32,12 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 WHIPTAIL = ("whiptail", "dialog")
+
+# Default wording for the capture countdown.
+CUE_PRESS = "PRESS AND HOLD THE FOB BUTTON NOW"
 
 
 # ------------------------------- backend choice ------------------------------
@@ -31,6 +45,17 @@ WHIPTAIL = ("whiptail", "dialog")
 _backend: Optional[str] = None
 _curses_broken = False
 _CURSES_FAILED = object()
+_interactive: Optional[bool] = None
+
+
+def _is_interactive() -> bool:
+    global _interactive
+    if _interactive is None:
+        try:
+            _interactive = bool(sys.stdin.isatty() and sys.stdout.isatty())
+        except Exception:
+            _interactive = False
+    return _interactive
 
 
 def _which(names: Sequence[str]) -> Optional[str]:
@@ -41,28 +66,36 @@ def _which(names: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _curses_ok() -> bool:
+    if _curses_broken:
+        return False
+    try:
+        import curses
+    except Exception:
+        return False
+    return hasattr(curses, "wrapper")
+
+
 def backend(name: Optional[str] = None) -> str:
     """Return (and cache) the backend to use."""
     global _backend
-    wanted = (name or os.environ.get("CATSUB_UI") or "").strip().lower()
     # Anything that draws on the terminal needs a terminal: piped input or a
     # cron/systemd run gets the plain prompts no matter what was requested.
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not _is_interactive():
         return "plain"
+    wanted = (name or os.environ.get("CATSUB_UI") or "").strip().lower()
     if wanted in ("whiptail", "dialog"):
         if shutil.which(wanted):
             return wanted
-        return "curses" if (_curses_ok() and not _curses_broken) else "plain"
+        return "curses" if _curses_ok() else "plain"
     if wanted == "curses":
-        return "curses" if (_curses_ok() and not _curses_broken) else "plain"
+        return "curses" if _curses_ok() else "plain"
     if wanted == "plain":
-        return wanted
+        return "plain"
     if _backend is None:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            _backend = "plain"
-        elif _which(WHIPTAIL):
+        if _which(WHIPTAIL):
             _backend = "whiptail"
-        elif _curses_ok() and not _curses_broken:
+        elif _curses_ok():
             _backend = "curses"
         else:
             _backend = "plain"
@@ -70,17 +103,10 @@ def backend(name: Optional[str] = None) -> str:
 
 
 def reset() -> None:
-    """Forget the cached backend (used by tests)."""
-    global _backend
+    """Forget the cached backend (used by tests / --ui switches)."""
+    global _backend, _interactive
     _backend = None
-
-
-def _curses_ok() -> bool:
-    try:
-        import curses  # noqa: F401
-    except Exception:
-        return False
-    return True
+    _interactive = None
 
 
 # --------------------------------- whiptail ---------------------------------
@@ -94,22 +120,24 @@ def _wt_run(args: List[str]) -> Optional[Tuple[int, str]]:
     if not exe:
         return None
     read_fd, write_fd = os.pipe()
-    answer = ""
     try:
         proc = subprocess.run(
             [exe, *args, "--output-fd", str(write_fd)],
             pass_fds=(write_fd,),
             text=True,
         )
-        os.close(write_fd)
-        write_fd = -1
+    except (OSError, ValueError):
+        proc = None
+    finally:
+        os.close(write_fd)          # parent's copy is no longer needed
+    # read_fd is owned by fdopen; the with-block closes it on exit
+    try:
         with os.fdopen(read_fd, "r", encoding="utf-8", errors="replace") as handle:
             answer = handle.read()
     except OSError:
+        answer = ""
+    if proc is None:
         return None
-    finally:
-        if write_fd >= 0:
-            os.close(write_fd)
     return proc.returncode, answer.strip()
 
 
@@ -129,6 +157,89 @@ def _wt_out(args: List[str]) -> Optional[str]:
         return None
     code, answer = result
     return answer if code == 0 else None
+
+
+def _wt_gauge(title: str, lead_in: float, seconds: float,
+              done: Optional[object], on_lead_end: Optional[Callable[[], None]],
+              cue: str, text: str) -> Optional[bool]:
+    """One gauge box for the whole sequence: countdown -> recording.
+
+    The changing label uses the "XXX" protocol. dialog understands it;
+    whiptail's gauge parses every stdin line as a number, so it would sit at 0%
+    showing the opening text and no countdown at all - the exact "nothing
+    happens until it ends" report. For whiptail we return None so the caller
+    draws the countdown on the terminal instead.
+
+    Returns True when shown to the end, False when cancelled before the start,
+    None when this backend cannot show a live label.
+    """
+    mode = backend()
+    if mode != "dialog":
+        return None
+    exe = _which((mode,))
+    if not exe:
+        return None
+    try:
+        proc = subprocess.Popen(
+            [exe, "--title", title, "--gauge", text or "Get ready...",
+             "12", "78", "0"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, text=True,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if proc.stdin is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return None
+
+    total = max(0.1, lead_in + seconds)
+    start = time.monotonic()
+    lead_end = start + max(0.0, lead_in)
+    fired = False
+    ok = True
+    try:
+        while True:
+            now = time.monotonic()
+            elapsed = now - start
+            if not fired and now >= lead_end:
+                fired = True
+                if on_lead_end is not None:
+                    on_lead_end()
+            if now >= lead_end:
+                left = max(0.0, seconds - (now - lead_end))
+                message = f"RECORDING - keep holding the fob   {left:.1f} s left"
+            else:
+                message = f"{cue} - recording starts in {lead_end - now:.1f} s"
+            percent = min(100, int(elapsed / total * 100))
+            # XTITLE protocol: lets the message change while the bar moves.
+            proc.stdin.write(f"XXX\n{percent}\n{message}\nXXX\n")
+            proc.stdin.flush()
+            if done is not None and done.is_set():
+                break
+            if now >= start + total:
+                break
+            time.sleep(0.15)
+        proc.stdin.write("XXX\n100\ndone\nXXX\n")
+        proc.stdin.flush()
+        proc.wait(timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # If the countdown already fired, the capture is running: do not fall
+        # back to another progress widget and restart it.
+        ok = fired
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.wait(timeout=2)
+        except Exception:
+            pass
+    return ok
 
 
 # ---------------------------------- curses ----------------------------------
@@ -161,6 +272,7 @@ def _curses_menu(title: str, text: str, items: Sequence[str], default: int) -> O
     def run(stdscr, curses):
         current = max(0, min(default, len(items) - 1))
         top = 0
+        count = len(items)
         while True:
             stdscr.erase()
             height, width = stdscr.getmaxyx()
@@ -179,7 +291,7 @@ def _curses_menu(title: str, text: str, items: Sequence[str], default: int) -> O
                 top = current - visible + 1
             for offset in range(visible):
                 index = top + offset
-                if index >= len(items):
+                if index >= count:
                     break
                 label = f" {index + 1:>2}. {items[index]} "
                 attr = curses.A_REVERSE if index == current else curses.A_NORMAL
@@ -191,24 +303,24 @@ def _curses_menu(title: str, text: str, items: Sequence[str], default: int) -> O
             stdscr.refresh()
             key = stdscr.getch()
             if key in (curses.KEY_UP, ord("k")):
-                current = (current - 1) % len(items)
+                current = (current - 1) % count
             elif key in (curses.KEY_DOWN, ord("j")):
-                current = (current + 1) % len(items)
+                current = (current + 1) % count
             elif key == curses.KEY_PPAGE:
                 current = max(0, current - visible)
             elif key == curses.KEY_NPAGE:
-                current = min(len(items) - 1, current + visible)
+                current = min(count - 1, current + visible)
             elif key in (curses.KEY_HOME, ord("g")):
                 current = 0
             elif key in (curses.KEY_END, ord("G")):
-                current = len(items) - 1
+                current = count - 1
             elif key in (curses.KEY_ENTER, 10, 13):
                 return current
             elif key in (ord("q"), 27):
                 return None
             elif ord("1") <= key <= ord("9"):
                 index = key - ord("1")
-                if index < len(items):
+                if index < count:
                     return index
     return _curses_call(run)
 
@@ -243,6 +355,58 @@ def _curses_input(title: str, text: str, default: str) -> Optional[str]:
     return _curses_call(run)
 
 
+def _draw_bar(width: int, fraction: float) -> str:
+    filled = int(max(0.0, min(1.0, fraction)) * width)
+    return "#" * filled + "-" * (width - filled)
+
+
+def _curses_progress(title: str, lead_in: float, seconds: float,
+                     done: Optional[object],
+                     on_lead_end: Optional[Callable[[], None]],
+                     cue: str, text: str) -> object:
+    def run(stdscr, curses):
+        start = time.monotonic()
+        lead_end = start + max(0.0, lead_in)
+        fired = False
+        stdscr.nodelay(True)
+        while True:
+            now = time.monotonic()
+            if not fired and now >= lead_end:
+                fired = True
+                if on_lead_end is not None:
+                    on_lead_end()
+            height, width = stdscr.getmaxyx()
+            stdscr.erase()
+            stdscr.addnstr(0, 0, f" {title} ".ljust(width - 1), width - 1,
+                           curses.A_REVERSE | curses.A_BOLD)
+            if now < lead_end:
+                left = lead_end - now
+                lines = [cue, "", f"recording starts in {left:.1f} s"]
+                fraction = 1.0 - left / max(0.001, lead_in)
+            else:
+                elapsed = now - lead_end
+                left = max(0.0, seconds - elapsed)
+                lines = [text or "Recording...", "", f"{left:.1f} s left"]
+                fraction = 1.0 - (left / seconds if seconds else 1.0)
+            row = 2
+            for line in lines:
+                stdscr.addnstr(row, 3, line, width - 6,
+                               curses.A_BOLD if row == 2 else curses.A_NORMAL)
+                row += 2
+            stdscr.addnstr(row + 1, 3, f"[{_draw_bar(max(10, width - 12), fraction)}]",
+                           width - 6, curses.A_NORMAL)
+            stdscr.refresh()
+            ch = stdscr.getch()
+            if ch in (27, ord("q")):   # ESC / q aborts
+                return None
+            if done is not None and done.is_set():
+                return True
+            if now >= lead_end + seconds + 0.1:
+                return True
+            time.sleep(0.08)
+    return _curses_call(run)
+
+
 # ---------------------------------- plain -----------------------------------
 
 def _plain_menu(title: str, text: str, items: Sequence[str], default: int) -> Optional[int]:
@@ -253,6 +417,7 @@ def _plain_menu(title: str, text: str, items: Sequence[str], default: int) -> Op
     for index, item in enumerate(items, 1):
         mark = "*" if index - 1 == default else " "
         print(f" {mark}{index:>2}) {item}")
+    count = len(items)
     while True:
         try:
             raw = input(f"Choice [{default + 1}]: ").strip()
@@ -263,7 +428,7 @@ def _plain_menu(title: str, text: str, items: Sequence[str], default: int) -> Op
             return default
         if raw.lower() in ("q", "quit"):
             return None
-        if raw.isdigit() and 1 <= int(raw) <= len(items):
+        if raw.isdigit() and 1 <= int(raw) <= count:
             return int(raw) - 1
         print("   Invalid choice.")
 
@@ -281,18 +446,61 @@ def _plain_input(title: str, text: str, default: str) -> Optional[str]:
     return raw or default
 
 
+def _plain_progress(title: str, lead_in: float, seconds: float,
+                    done: Optional[object],
+                    on_lead_end: Optional[Callable[[], None]],
+                    cue: str, text: str) -> None:
+    start = time.monotonic()
+    lead_end = start + max(0.0, lead_in)
+    end = lead_end + max(0.0, seconds)
+    fired = False
+    if lead_in <= 0:
+        # Nothing to count down: start the worker before the first bar so the
+        # recording covers exactly `seconds`, not the whole wait.
+        fired = True
+        if on_lead_end is not None:
+            on_lead_end()
+    print()
+    print(f"== {title} ==")
+    while True:
+        now = time.monotonic()
+        if not fired and now >= lead_end:
+            fired = True
+            if on_lead_end is not None:
+                on_lead_end()
+        if now < lead_end:
+            left = lead_end - now
+            bar = _draw_bar(20, 1.0 - left / max(0.001, lead_in))
+            sys.stdout.write(f"\r   {cue}  in {left:4.1f}s   [{bar}]")
+        else:
+            elapsed = now - lead_end
+            left = max(0.0, seconds - elapsed)
+            bar = _draw_bar(20, 1.0 - (left / seconds if seconds else 1.0))
+            sys.stdout.write(f"\r   RECORDING  {left:4.1f}s left  [{bar}]")
+        sys.stdout.flush()
+        if done is not None and done.is_set():
+            break
+        if now >= end:
+            break
+        time.sleep(0.08)
+    print()
+
+
 # --------------------------------- public API -------------------------------
 
-def menu(title: str, items: Sequence[str], text: str = "", default: int = 0) -> Optional[int]:
+def menu(title: str, items: Sequence[str], text: str = "", default: int = 0,
+         height: Optional[int] = None, width: int = 78) -> Optional[int]:
     """Show a menu; returns the 0-based index or None when cancelled."""
     items = list(items)
     if not items:
         return None
     mode = backend()
     if mode in ("whiptail", "dialog"):
+        # Grows with the text: a 17-frame catalogue used to be cut off at 20 rows.
+        rows = height or min(42, max(12, len(items) + len(text.splitlines()) + 5))
         args = ["--title", title, "--default-item", str(default),
-                "--menu", text or "Choose:", "20", "78",
-                str(min(len(items), 12))]
+                "--menu", text or "Choose:", str(rows), str(width),
+                str(min(len(items), 14))]
         for index, item in enumerate(items):
             args += [str(index), item]
         out = _wt_out(args)
@@ -358,7 +566,7 @@ def confirm(title: str, text: str = "", default: bool = True) -> bool:
     """Yes/no question; cancel counts as No."""
     mode = backend()
     if mode in ("whiptail", "dialog"):
-        args = ["--title", title, "--yesno", text or title, "12", "78"]
+        args = ["--title", title, "--yesno", text or title, "14", "78"]
         if not default:
             args.append("--defaultno")
         return _wt(args) is not None
@@ -384,7 +592,9 @@ def msg(title: str, text: str = "") -> None:
     """Blocking information box."""
     mode = backend()
     if mode in ("whiptail", "dialog"):
-        _wt(["--title", title, "--msgbox", text or title, "20", "78"])
+        # Height follows the text: 20 rows cut off the 17-frame catalogue.
+        rows = min(40, max(8, len(text.splitlines()) + 6))
+        _wt(["--title", title, "--msgbox", text or title, str(rows), "78"])
         return
     if mode == "curses":
         if _curses_textbox_text(title, text) is not _CURSES_FAILED:
@@ -395,7 +605,7 @@ def msg(title: str, text: str = "") -> None:
         print(f"   {line}")
 
 
-def _curses_textbox_text(title: str, text: str) -> None:
+def _curses_textbox_text(title: str, text: str) -> object:
     def run(stdscr, curses):
         stdscr.erase()
         height, width = stdscr.getmaxyx()
@@ -404,7 +614,14 @@ def _curses_textbox_text(title: str, text: str) -> None:
         row = 2
         for line in text.splitlines():
             if row >= height - 2:
-                break
+                stdscr.addnstr(height - 2, 2, "-- more (press a key) --",
+                               width - 3, curses.A_DIM)
+                stdscr.refresh()
+                stdscr.getch()
+                stdscr.erase()
+                stdscr.addnstr(0, 0, f" {title} ".ljust(width - 1), width - 1,
+                               curses.A_REVERSE | curses.A_BOLD)
+                row = 2
             stdscr.addnstr(row, 2, line, width - 3)
             row += 1
         stdscr.addnstr(height - 2, 2, " press any key ", width - 3, curses.A_DIM)
@@ -419,7 +636,7 @@ def textbox(title: str, path: str) -> None:
     if mode in ("whiptail", "dialog"):
         if _wt(["--title", title, "--textbox", str(path), "22", "78"]) is not None:
             return
-    if mode == "curses":
+    if mode in ("curses", "whiptail", "dialog"):
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
                 content = handle.read()
@@ -438,39 +655,38 @@ def textbox(title: str, path: str) -> None:
         print(f"   Cannot read file: {exc}")
 
 
-def progress(title: str, text: str, seconds: float) -> None:
-    """Countdown for the rxraw window (a gauge on whiptail, dots otherwise)."""
-    total = max(0.1, float(seconds))
+def progress(title: str, text: str = "", seconds: float = 0.0,
+             done: Optional[object] = None, lead_in: float = 0.0,
+             on_lead_end: Optional[Callable[[], None]] = None,
+             cue: str = CUE_PRESS) -> bool:
+    """Countdown + progress for one rxraw window.
+
+    lead_in      seconds of visible countdown *before* anything is recorded
+    on_lead_end  called exactly when the countdown hits zero (start the capture)
+    done         threading.Event set by the worker; the bar closes as soon as it
+                 is set, so a fast failure does not keep the user waiting
+                 through the whole window
+
+    Returns False only when the operator cancelled the countdown before the
+    worker was started (nothing recorded); True otherwise.
+    """
+    lead = max(0.0, float(lead_in))
+    window = max(0.0, float(seconds))
     mode = backend()
     if mode in ("whiptail", "dialog"):
-        exe = _which((mode,))
-        if exe:
-            try:
-                proc = subprocess.Popen(
-                    [exe, "--title", title, "--gauge", text or "Capturing...",
-                     "10", "78", "0"],
-                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, text=True,
-                )
-                start = time.time()
-                while True:
-                    done = time.time() - start
-                    percent = min(100, int(done / total * 100))
-                    proc.stdin.write(f"{percent}\n")
-                    proc.stdin.flush()
-                    if percent >= 100:
-                        break
-                    time.sleep(0.2)
-                proc.stdin.write("100\n")
-                proc.stdin.flush()
-                proc.wait(timeout=5)
-                return
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-    print(f"{title}: {text}")
-    steps = 20
-    for index in range(steps + 1):
-        filled = "#" * index
-        print(f"\r   [{filled:<{steps}}] {index * 100 // steps:3d}%", end="", flush=True)
-        time.sleep(total / steps)
-    print()
+        shown = _wt_gauge(title, lead, window, done, on_lead_end, cue, text)
+        if shown is not None:
+            return bool(shown)
+    elif mode == "curses":
+        result = _curses_progress(title, lead, window, done, on_lead_end, cue, text)
+        if result is not _CURSES_FAILED:
+            return bool(result)
+    _plain_progress(title, lead, window, done, on_lead_end, cue, text)
+    return True
+
+
+def lead_in(title: str, text: str = "", seconds: float = 3.0,
+            cue: str = CUE_PRESS) -> None:
+    """Standalone countdown with no recording attached (used before rxraw when
+    the caller wants the operator ready before the port is even configured)."""
+    progress(title, text, 0.0, None, float(seconds), None, cue)

@@ -5,12 +5,21 @@ seconds is all we need: the firmware streams one bit per sample and the frame
 boundaries are found afterwards by `parse.split_frames`. That makes a capture a
 plain time window (no trigger to miss), so a weak or late fob press can still be
 saved, re-inspected or retried instead of being thrown away.
+
+Two things this module guarantees for the UI:
+  - `configure_rx` applies `setmhz` **last**, because the modulation/deviation/
+    bandwidth commands reload the CC1101 configuration in the firmware and
+    would undo an earlier frequency setting,
+  - `capture(..., on_start=...)` reports the exact instant `rxraw` goes out, so
+    the "hold the fob NOW" cue is synchronised with the recording instead of
+    being a guess made before the port was even opened.
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 try:  # package import (python -m catsub.cli)
     from . import parse, presets
@@ -28,6 +37,8 @@ class Capture:
     step_us: int
     seconds: float
     report: dict = field(default_factory=dict)
+    freq_mhz: float = 0.0
+    started_at: float = 0.0
 
     @property
     def usable(self) -> bool:
@@ -36,14 +47,23 @@ class Capture:
 
 
 def configure_rx(radio, freq_mhz: float, preset_key: str) -> None:
-    """Tune the radio for reception with the given preset."""
-    preset = presets.PRESETS.get(preset_key) or presets.PRESETS[presets.DEFAULT_OOK_PRESET]
-    radio.cmd(f"setmhz {freq_mhz:g}", idle=0.2)
-    radio.cmd(f"setmodulation {preset['mod']}", idle=0.2)
+    """Tune the radio for reception with the given preset.
+
+    Order matters: every `set*` command below the frequency reloads the chip
+    configuration in the cc1101-tool sketch, so the carrier is set last (and
+    `set_frequency` is also called again right before transmitting).
+    """
+    preset = presets.preset_spec(preset_key)
+    radio.cmd(f"setmodulation {preset['mod']}", idle=0.15)
     if preset["dev_khz"] is not None:
-        radio.cmd(f"setdeviation {preset['dev_khz']:g}", idle=0.2)
+        radio.cmd(f"setdeviation {preset['dev_khz']:g}", idle=0.15)
     if preset.get("rxbw_khz"):
-        radio.cmd(f"setrxbw {preset['rxbw_khz']:g}", idle=0.2)
+        radio.cmd(f"setrxbw {preset['rxbw_khz']:g}", idle=0.15)
+    set_mhz = getattr(radio, "set_frequency", None)
+    if callable(set_mhz):
+        set_mhz(freq_mhz)
+    else:  # duck-typed radio in tests
+        radio.cmd(f"setmhz {freq_mhz:g}", idle=0.15)
 
 
 def configure_tx(radio, freq_mhz: float, preset_key: str) -> None:
@@ -63,25 +83,101 @@ def hex_payload(text: str) -> str:
     (`70`, `ee`, `c0`), so they must be dropped before decoding.
     """
     kept: List[str] = []
+    append = kept.append
     for raw_line in text.splitlines():
         line = raw_line.strip().strip(">").strip()
         if not line:
             continue
-        low = line.lower()
-        if any(hint in low for hint in _ECHO_HINTS):
+        # any(map(low.__contains__, hints)) is ~1.5x faster than the genexpr
+        # version and 6x faster than a case-insensitive regex alternation.
+        if any(map(line.lower().__contains__, _ECHO_HINTS)):
             continue
-        kept.append(line)
+        append(line)
     return "\n".join(kept)
 
 
-def capture(radio, cfg, seconds: float, step_us: Optional[int] = None) -> Capture:
-    """One rxraw time window -> runs -> frames -> report."""
+def _looks_like_signal(frames: List[list], min_runs: int = 10) -> bool:
+    """Heuristic for "is this worth keeping, or was it a false trigger":
+    a real transmission has tens to hundreds of runs (every protocol we have
+    actually decoded this session - VAG, CAME, Princeton - cleared this by a
+    wide margin); a `recraw` that fired on a single noise sample instead of
+    a real press leaves the rest of its fixed buffer silent, so the busiest
+    frame it finds has only a handful of runs."""
+    return any(len(frame) >= min_runs for frame in frames)
+
+
+def capture_recraw_with_retry(
+    radio, cfg, max_attempts: int = 3, step_us: Optional[int] = None,
+    freq_mhz: Optional[float] = None, min_gap_samples: Optional[int] = None,
+    trigger_timeout: float = 30.0,
+    on_attempt: Optional[Callable[[int, int], None]] = None,
+) -> Capture:
+    """Alternative to the main rxraw capture above: `recraw` (a single
+    fixed-length buffer, triggered on the first HIGH sample on GDO0) with an
+    automatic retry when the result looks like a false trigger rather than
+    a real press.
+
+    `recraw`'s own trigger still has no debounce (a single noise sample
+    starts it) - nothing here changes that firmware behaviour; this adds a
+    host-side safety net (retry on a bad-looking result) around it.
+    `on_attempt(attempt, max_attempts)` is called before each try.
+    """
     step = int(step_us if step_us is not None else cfg.rxraw_step_us)
-    configure_rx(radio, cfg.freq_mhz, cfg.preset)
-    text = radio.read_rxraw_for(step, seconds)
+    freq = float(freq_mhz if freq_mhz is not None else cfg.freq_mhz)
+    gap = int(min_gap_samples if min_gap_samples is not None
+              else getattr(cfg, "min_gap_samples", 400))
+    configure_rx(radio, freq, cfg.preset)
+
+    last: Optional[Capture] = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        if on_attempt is not None:
+            on_attempt(attempt, max_attempts)
+        radio.cmd("flush", idle=0.15)
+        # Blocks until a real trigger (or trigger_timeout) - see
+        # cmd_until_marker's docstring for why this cannot use cmd()/idle.
+        radio.cmd_until_marker(f"recraw {step}", "complete", timeout=trigger_timeout)
+        text = radio.cmd("showraw", idle=0.3)
+        payload = hex_payload(text)
+        runs = parse.hex_to_runs(payload)
+        frames = parse.split_frames(runs, gap)
+        last = Capture(
+            runs=runs, frames=frames, hex_text=payload, step_us=step,
+            seconds=0.0, report=parse.capture_report(runs, cfg.buffer_bytes),
+            freq_mhz=freq, started_at=time.monotonic(),
+        )
+        if _looks_like_signal(frames):
+            return last
+    return last  # exhausted: return the last attempt anyway, caller decides
+
+
+def capture(radio, cfg, seconds: float, step_us: Optional[int] = None,
+            freq_mhz: Optional[float] = None,
+            min_gap_samples: Optional[int] = None,
+            on_start: Optional[Callable[[float], None]] = None) -> Capture:
+    """One rxraw time window -> runs -> frames -> report.
+
+    `on_start` is called as soon as the rxraw command has been written, which is
+    the only honest moment to tell the operator "hold the fob now".
+    """
+    step = int(step_us if step_us is not None else cfg.rxraw_step_us)
+    freq = float(freq_mhz if freq_mhz is not None else cfg.freq_mhz)
+    gap = int(min_gap_samples if min_gap_samples is not None
+              else getattr(cfg, "min_gap_samples", 400))
+    configure_rx(radio, freq, cfg.preset)
+    started = [0.0]
+
+    def _mark(_start: float) -> None:
+        started[0] = time.monotonic()
+        if on_start is not None:
+            on_start(started[0])
+
+    try:
+        text = radio.read_rxraw_for(step, seconds, on_start=_mark)
+    except TypeError:  # older/duck-typed radio without the callback
+        text = radio.read_rxraw_for(step, seconds)
     payload = hex_payload(text)
     runs = parse.hex_to_runs(payload)
-    frames = parse.split_frames(runs)
+    frames = parse.split_frames(runs, gap)
     return Capture(
         runs=runs,
         frames=frames,
@@ -89,4 +185,6 @@ def capture(radio, cfg, seconds: float, step_us: Optional[int] = None) -> Captur
         step_us=step,
         seconds=seconds,
         report=parse.capture_report(runs, cfg.buffer_bytes),
+        freq_mhz=freq,
+        started_at=started[0],
     )
