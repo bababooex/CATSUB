@@ -58,7 +58,7 @@ bash run.sh
 or from the repository root:
 
 ```bash
-python -m catsub.cli
+python cli.py
 ```
 
 Capture/replay needs `pip install pyserial`. The core and the tests run without it.
