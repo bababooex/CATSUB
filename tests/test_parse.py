@@ -137,7 +137,7 @@ def _scripted(menu_answers, int_answers, log):
         log.append(("ask", title))
         return str(default)
 
-    def fake_confirm(title, default=True):
+    def fake_confirm(title, text="", default=True):
         log.append(("confirm", title))
         return True
 
