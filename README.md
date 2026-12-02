@@ -99,3 +99,7 @@ Everything lives in `config.py` (or menu -> Settings):
   scattered pulse widths KAT cannot decode. The code is still there, just not reachable
   from the menu, until that gets its own calibration pass. Transmitting is real RF in any
   case - only use it where you are allowed to.
+
+## TO DO
+- **Send next rolling code / replay static code**: Because Kara Zajac, author of the [KAT](https://github.com/KaraZajac/KAT) tool, added --emit-next button option, I will try to finish TX part next, to make it complete translation layer between KAT and CC1101 tool, atleast in script, manual version with option menu, like it is now.
+  
