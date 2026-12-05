@@ -597,7 +597,7 @@ def cmd_capture_recraw(session: Session) -> None:
         )
         if step is None:
             return
-        attempts = ui.ask_int("Retries on a bad-looking capture", default=3, lo=1, hi=10)
+        attempts = ui.ask_int("Retries on a bad-looking capture", default=5, lo=1, hi=10)
         if attempts is None:
             return
 
@@ -884,14 +884,18 @@ def cmd_calibrate(session: Session) -> None:
         "2. Press and HOLD the fob button for the whole window.\n"
         "3. CATSUB measures the shortest pulse of the capture and tells you\n"
         "   whether the current sample step is fine, too fine or too coarse.\n\n"
-        "No need to know the protocol beforehand.\n\n"
+        "No need to know the protocol beforehand, but it helps a lot (see the next "
+        "question) if you DO know the real TE of the signal you are capturing - "
+        "especially on fast FSK protocols, where the margin for error is small. If "
+        "you do not have one of those on hand, a known-timing reference fob is a good "
+        "stand-in: for FSK, Kia V5 (TE ~400/800 us); for ASK, VAG (TE ~300/600 us).\n\n"
         f"Tip: set rxraw step low first (Settings, e.g. 50; now {cfg.step_for()}) and "
         "calibrate overhead against that - it decodes more reliably than calibrating a "
         "coarse step.\n\n"
         f"Overhead is calibrated per preset, not globally - this measures and saves it "
         f"for the CURRENT preset only ({cfg.preset}).",
     )
-    seconds = ui.ask_float("Capture window in seconds", default=6.0)
+    seconds = ui.ask_float("Capture window in seconds", default=4.0)
     if seconds is None or seconds <= 0:
         return
     lead = float(getattr(cfg, "press_lead_s", 3.0))
@@ -920,8 +924,8 @@ def cmd_calibrate(session: Session) -> None:
     best, pool = picked
     measured = ui.confirm(
         "Known pulse length?",
-        "Do you know the shortest pulse of THIS capture (not the protocol in "
-        "general)?\n\n"
+        "Do you know the shortest pulse of the protocol (better: this "
+        "signal's exact TE)?\n\n"
         "Yes - I will enter it (e.g. 250 for a 250 us half-bit).\n"
         "No  - use the length measured from the capture.",
         default=False,
@@ -931,12 +935,13 @@ def cmd_calibrate(session: Session) -> None:
     if measured:
         nominal = ui.ask_float(
             "Shortest pulse of THIS fob/capture (us)",
-            "Use the real value for this exact fob and preset, not a "
-            "protocol's documented/decoder TE_SHORT: a decoder's tolerance "
-            "window can be wider than the real signal (e.g. Kia V6's decoder "
-            "tolerates ~200 us, but a real FM476 capture's actual pulse is "
-            "~172 us), and feeding the documented figure instead of the real "
-            "one silently miscalibrates - it will not look wrong here, only "
+            "Ideally use the real value for this exact fob and preset, "
+            "especially on fast FSK protocols like Kia V6 and similar: a "
+            "protocol's documented/decoder TE_SHORT tolerance window can be "
+            "wider than the real signal (e.g. Kia V6's decoder tolerates "
+            "~200 us, but a real FM476 capture's actual pulse is ~172 us), "
+            "and feeding the documented figure instead of the real one "
+            "silently miscalibrates - it will not look wrong here, only "
             "when it fails to decode later.",
             default=250.0)
         if nominal is None or nominal <= 0:
