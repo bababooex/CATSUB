@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+import presets
 
 CONFIG_PATH = Path(__file__).resolve().parent / "catsub.json"
 
@@ -43,13 +45,43 @@ class Config:
     # (A float here, e.g. 70.0, used to make ask_int reject its own
     # pre-filled default: int("70.0") raises, even though 70.0 is whole.)
     rxraw_step_us: int = 70
+    # Per-modulation rxraw step, keyed "ASK" or "FSK" (see presets.mod_key), overriding
+    # rxraw_step_us once a modulation has its own calibrated step (step_for/set_step below).
+    # Coarser than overhead_by_preset on purpose: the step is how finely the firmware times
+    # samples (ASK vs FSK demodulator output shape), not the CC1101 group delay, which is why
+    # overhead needs a value per preset but the step only per modulation. rxraw_step_us remains
+    # the fallback for a modulation that has not been set.
+    rxraw_step_by_mod: Dict[str, int] = field(default_factory=dict)
     # Firmware sampling overhead: effective step = rxraw_step_us + overhead_us.
     # Float on purpose: a calibrated value is rarely a whole number (e.g.
     # 6.43) and this one is never sent to the firmware, only added in here.
+    #
+    # Also used as the TX overhead estimate for playraw (see replay.tx_plan):
+    # the firmware's playraw loop is the same shape as rxraw/recraw's (same
+    # delayMicroseconds(raw_arg) per bit either way), so its overhead is
+    # assumed to be about the same - not independently measured, see README.
+    # There is no separate playraw_step_us: replay uses a capture's own
+    # tagged step when there is one (cli._read_tx_meta), else effective_step_us
+    # below, the same value rxraw/recraw would use - one step setting instead
+    # of two that could silently drift apart.
     overhead_us: float = 12.0
-    # Step used when transmitting with playraw (us). Same atoi() constraint
-    # as rxraw_step_us above - keep this an int too.
-    playraw_step_us: int = 70
+    # Per-preset calibrated overhead, keyed by preset name (e.g. "FM476"),
+    # overriding overhead_us for a preset once it has been calibrated (see
+    # overhead_for/set_overhead below). Most of overhead_us is not firmware
+    # loop time at all but the CC1101's own demodulator group delay, which
+    # depends on that preset's deviation/RXBW - so a value calibrated on one
+    # ASK preset does not carry over to an FSK one (or to a different-RXBW
+    # preset of the same modulation). overhead_us remains the fallback for
+    # any preset that has not been calibrated yet.
+    overhead_by_preset: Dict[str, float] = field(default_factory=dict)
+    # Manual fine-tune added on top of the calibrated overhead for playraw only (see
+    # replay.tx_plan) - the TX overhead is only an estimate (reusing rxraw's calibrated
+    # overhead), and the two can differ for real hardware reasons (digitalWrite vs
+    # digitalRead+bitWrite cost). If a replay consistently plays a bit slow/fast, nudge this
+    # (positive = playraw gets a smaller raw argument, i.e. assume more TX overhead) rather
+    # than touching the calibrated overhead, which rxraw/recraw also depend on. Not a
+    # calibration - just a manual correction until one exists.
+    tx_overhead_trim_us: float = 0.0
     # Apply denoise_runs() to every frame before showing/exporting it. Off by
     # default: turn it on (Settings) once you have compared a capture with and
     # without it and are happy with `denoise_min_samples` for your signal.
@@ -64,15 +96,43 @@ class Config:
     min_gap_samples: int = 400
     # Countdown shown before rxraw starts, so the fob is already keyed.
     press_lead_s: float = 3.0
+    # A pause here (recraw_min_runs guard, recraw_settle_s) was tried and
+    # removed while chasing the first-recraw-of-a-session "only ~11 samples"
+    # bug - it turned out to be a leftover tail in the firmware's shared
+    # recording buffer from whatever ran before it (see capture_recraw_with_
+    # retry's and transmit()'s "flush" calls, added later and confirmed to
+    # fix it), not a reaction-time race, so neither a guard nor a delay could
+    # have addressed it.
     # UI backend: auto | whiptail | curses | plain (see ui.py).
     ui: str = "auto"
     kat_path: str = "kat"
     work_dir: str = str(Path.home() / "catsub-captures")
 
+    def overhead_for(self, preset: Optional[str] = None) -> float:
+        """Calibrated overhead for `preset` (default: the current preset),
+        falling back to overhead_us for one that has not been calibrated."""
+        return self.overhead_by_preset.get(
+            preset if preset is not None else self.preset, self.overhead_us)
+
+    def set_overhead(self, value: float, preset: Optional[str] = None) -> None:
+        """Store a calibrated overhead for `preset` (default: the current one)."""
+        self.overhead_by_preset[preset if preset is not None else self.preset] = float(value)
+
+    def step_for(self, preset: Optional[str] = None) -> int:
+        """Calibrated rxraw step for `preset`'s modulation (default: the current preset),
+        falling back to rxraw_step_us for a modulation that has not been calibrated."""
+        return self.rxraw_step_by_mod.get(
+            presets.mod_key(preset if preset is not None else self.preset), self.rxraw_step_us)
+
+    def set_step(self, value: int, preset: Optional[str] = None) -> None:
+        """Store a calibrated rxraw step for `preset`'s modulation (default: the current one)."""
+        self.rxraw_step_by_mod[presets.mod_key(preset if preset is not None else self.preset)] = int(value)
+
     @property
     def effective_step_us(self) -> float:
-        """Step the samples really represent: rxraw step plus firmware overhead."""
-        return float(self.rxraw_step_us + self.overhead_us)
+        """Step the samples really represent: this preset's modulation rxraw step (see
+        step_for) plus this preset's calibrated overhead (see overhead_for)."""
+        return float(self.step_for() + self.overhead_for())
 
     @property
     def freq_hz(self) -> int:
@@ -120,6 +180,13 @@ def load(path: Optional[Path] = None) -> Config:
                 setattr(cfg, key, int(value))
             elif isinstance(current, float):
                 setattr(cfg, key, float(value))
+            elif isinstance(current, dict):
+                if isinstance(value, dict):
+                    # rxraw_step_by_mod's int steps go over serial with atoi() like
+                    # rxraw_step_us (see its field comment); every other dict here holds
+                    # calibrated overheads, which are rarely whole numbers.
+                    elem = int if key == "rxraw_step_by_mod" else float
+                    setattr(cfg, key, {str(k): elem(v) for k, v in value.items()})
             else:
                 setattr(cfg, key, str(value))
         except (TypeError, ValueError):

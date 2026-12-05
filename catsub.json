@@ -1,18 +1,27 @@
 {
-  "port": "/dev/ttyACM0",
-  "baud": 115200,
-  "freq_mhz": 434.42,
-  "preset": "OOK101",
-  "rxraw_step_us": 65,
-  "overhead_us": 8.55,
-  "playraw_step_us": 91,
+  "port": "/dev/ttyUSB0",
+  "baud": 250000,
+  "freq_mhz": 433.92,
+  "preset": "OOK270",
+  "rxraw_step_us": 50,
+  "rxraw_step_by_mod": {
+    "ASK": 50,
+    "FSK": 35
+  },
+  "overhead_us": 0.0,
+  "overhead_by_preset": {
+    "FM476": 0.0,
+    "OOK270": 0.0,
+    "FM238": 0.0
+  },
+  "tx_overhead_trim_us": 0.0,
   "denoise_enabled": true,
   "denoise_min_samples": 2,
   "addraw_max_bytes": 60,
   "buffer_bytes": 1024,
-  "min_gap_samples": 350,
+  "min_gap_samples": 300,
   "press_lead_s": 2.0,
   "ui": "auto",
-  "kat_path": "kat",
+  "kat_path": "/mnt/c/Users/HP/Documents/GitHub/KAT-emit-poc/target/release/kat",
   "work_dir": "captures"
 }

@@ -404,13 +404,25 @@ def sub_to_pulses(text: str) -> Tuple[int, Optional[str], List[Pulse]]:
 
 def pulses_to_bits(pulses: List[Pulse], step_us: float) -> List[int]:
     """Pulses -> bitstream for transmission: each pulse becomes
-    round(duration / step) bits of its level (at least 1), 1 = HIGH, 0 = LOW."""
+    round(duration / step) bits of its level (at least 1), 1 = HIGH, 0 = LOW.
+
+    Carries the rounding remainder into the next pulse (Bresenham-style) instead
+    of rounding each pulse in isolation: a real capture's durations are already
+    exact multiples of `step_us` (built from sample counts in the first place),
+    so the carry stays ~0 and nothing changes for it. A KAT-generated .sub
+    (--emit-next), though, carries the protocol's own exact timing constants,
+    almost never exact multiples of this tool's calibrated step - rounding each
+    one independently lets that error accumulate over a whole frame; carrying it
+    forward keeps the total drift bounded to about one step instead."""
     bits: List[int] = []
     extend = bits.extend
+    carry = 0.0
     for level, dur in pulses:
-        n = int(round(dur / step_us))
+        total = dur + carry
+        n = int(round(total / step_us))
         if n < 1:
             n = 1
+        carry = total - n * step_us
         extend(_ONES * n if level else _ZEROS * n)
     return bits
 
@@ -607,7 +619,8 @@ def calibration_plan(runs: List[Run], step_us: float, overhead: float,
     unit_us         known fundamental in us (Manchester users can pass te/2);
                     overrides the value measured from the capture
     min_unit_us     shortest physically plausible unit; shorter runs are
-                    treated as sampling glitches
+                    treated as sampling glitches. Ignored when `unit_us` is
+                    given - see below.
 
     Returns a dict of plain numbers plus `advice` in {"ok", "finer", "coarser"},
     or None when the capture is unusable.
@@ -617,7 +630,19 @@ def calibration_plan(runs: List[Run], step_us: float, overhead: float,
     lengths = list(map(_SECOND, runs))
     if not lengths:
         return None
-    floor = max(1.1, min_unit_us / step_us)
+    if unit_us:
+        # A known nominal is a much tighter floor than the fixed min_unit_us:
+        # at an uncalibrated step, jitter of +-1-2 samples around the real
+        # unit can otherwise read as a shorter "credible" run and pull
+        # estimate_quantum onto that instead (e.g. nominal=250 at step=50 is
+        # 5 samples, but min_unit_us=150 floors at 3 - right where the jitter
+        # lands, so it never even gets a chance to see 5). 0.75x the nominal's
+        # sample count still leaves a one-sample-short truncation visible but
+        # drops runs that are only a 2x-undershoot of the real unit, which a
+        # fixed, nominal-unaware floor cannot tell from genuine jitter.
+        floor = max(1.1, 0.75 * float(unit_us) / step_us)
+    else:
+        floor = max(1.1, min_unit_us / step_us)
     quantum = estimate_quantum(lengths, min_quantum=floor)
     if not quantum:
         return None
@@ -640,7 +665,12 @@ def calibration_plan(runs: List[Run], step_us: float, overhead: float,
     elif raw > 255:                             # firmware step is a byte
         raw = 255
     effective = raw + overhead
-    per_unit = unit / step_us
+    # The firmware samples one bit every (raw + overhead) us, not every raw us -
+    # dividing by step_us alone here used to hide a too-large overhead: it could
+    # make a borderline setup (overhead a sizeable fraction of the raw step)
+    # read as comfortably "ok" while the real per-sample resolution the
+    # firmware actually captures at was already outside the healthy range.
+    per_unit = unit / (step_us + overhead)
     if per_unit < 3.0:
         advice = "finer"
     elif per_unit > 12.0:

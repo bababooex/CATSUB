@@ -60,11 +60,16 @@ def preset_spec(key: str) -> dict:
     return PRESETS.get(key) or PRESETS[DEFAULT_OOK_PRESET]
 
 
+def mod_key(preset: str) -> str:
+    """"ASK" or "FSK" for a preset key (falls back to OOK650, so always one of the two)."""
+    return "FSK" if preset_spec(preset)["mod"] == MOD_2FSK else "ASK"
+
+
 # ------------------------------- frequencies -------------------------------
 
 # Frequencies the KAT protocols use (from the README), limited to CC1101 bands.
 # 195 and 372.4 MHz from the KAT table are OUTSIDE the CC1101 bands - not here.
-COMMON_FREQS_MHZ = [315.0, 433.92, 868.35, 390.0, 430.5, 434.25, 434.42]
+COMMON_FREQS_MHZ = [314.35, 315.0, 390.0, 433.25, 433.65, 433.92, 434.42, 868.35, 915.0]
 
 # Bands the CC1101 can tune to (datasheet).
 CC1101_BANDS_MHZ = [(300.0, 348.0), (387.0, 464.0), (779.0, 928.0)]

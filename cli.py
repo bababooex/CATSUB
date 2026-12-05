@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 try:  # package import (python -m catsub.cli)
     from . import capture, config, parse, presets, replay, ui
@@ -67,6 +67,56 @@ def _write(cfg, name: str, text: str) -> Path:
     return path
 
 
+def _tx_meta_path(sub_path: Path) -> Path:
+    return sub_path.with_name(sub_path.name + ".step.json")
+
+
+def _write_tx_meta(sub_path: Path, step_us: float,
+                   overhead_us: Optional[float] = None) -> None:
+    """Tag a saved .sub with the step it was captured/built at (and the overhead
+    that was in effect then).
+
+    Without this, replay would always use whatever cfg.effective_step_us happens
+    to be in Settings at the time you replay, which may not match the protocol
+    this particular capture needs (see "What to tune" in the README) - each
+    .sub carries its own step instead.
+
+    `overhead_us` is frozen alongside the step because the two are a pair: the
+    step is raw + overhead, and replay must subtract the SAME overhead back out
+    to recover the raw argument (replay.tx_plan). Without freezing it, changing
+    overhead_us in Settings between capture and replay silently skews the TX
+    timing of this file. Best-effort: a write failure here must not stop the save.
+    """
+    meta = {"step_us": step_us}
+    if overhead_us is not None:
+        meta["overhead_us"] = overhead_us
+    try:
+        import json
+        _tx_meta_path(sub_path).write_text(json.dumps(meta), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _read_tx_meta(sub_path: Path) -> Optional[Tuple[float, Optional[float]]]:
+    """The (step, overhead) tagged onto `sub_path` by `_write_tx_meta`, or None
+    (no tag, unreadable, or no numeric step). The overhead is None for an
+    old-format tag that only stored the step - the caller then falls back to the
+    live calibrated overhead, the pre-fix behaviour."""
+    meta_path = _tx_meta_path(sub_path)
+    if not meta_path.exists():
+        return None
+    try:
+        import json
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        step = data.get("step_us")
+        if step is None:
+            return None
+        overhead = data.get("overhead_us")
+        return float(step), (float(overhead) if overhead is not None else None)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _raw_dump(cap, cfg, label: str) -> str:
     header = [
         "# CATSUB raw capture",
@@ -75,7 +125,7 @@ def _raw_dump(cap, cfg, label: str) -> str:
         f"# frequency: {cap.freq_mhz or cfg.freq_mhz:g} MHz",
         f"# preset: {cfg.preset}",
         f"# rxraw step: {cap.step_us} us"
-        f" (effective {cap.step_us + cfg.overhead_us} us)",
+        f" (effective {cap.step_us + cfg.overhead_for()} us)",
         f"# window: {cap.seconds:g} s",
         f"# runs: {cap.report.get('runs', 0)}",
         f"# samples: {cap.report.get('total_samples', 0)}",
@@ -189,7 +239,7 @@ def pick_preset(cfg) -> Optional[str]:
     keys = list(presets.PRESETS)
     items = [f"{key}  ({presets.sub_name(key)})" for key in keys]
     items.append(f"Keep {cfg.preset}")
-    default = keys.index(cfg.preset) if cfg.preset in keys else 0
+    default = len(items) - 1
     index = ui.menu(
         "Preset",
         items,
@@ -261,10 +311,11 @@ def _choose_frame(info: dict, title: str = "Frame to convert") -> Optional[int]:
     1. A dominant repeated length (more than half the real candidates) is
        offered as a single yes/no - the common case needs no list at all.
     2. Otherwise: one scrollable menu entry per DISTINCT length (N identical
-       repeats of the same press collapse into one "xN" entry instead of N
-       near-duplicate rows - that, not the dialog's size, was most of why
-       the old list did not fit), with noise blips (single-run frames)
-       dropped unless nothing else is left to choose from.
+       repeats of the same press collapse into one entry, labelled with all
+       their original frame numbers (#5, #11, ...), instead of N near-
+       duplicate rows - that, not the dialog's size, was most of why the old
+       list did not fit), with noise blips (single-run frames) dropped
+       unless nothing else is left to choose from.
     """
     reports = info["reports"]
     suggested = info["suggested"]
@@ -306,13 +357,21 @@ def _choose_frame(info: dict, title: str = "Frame to convert") -> Optional[int]:
     items: List[str] = []
     representative: List[int] = []
     for length, indices in ordered:
-        rep = reports[indices[0]]
-        count_note = f"  x{len(indices)}" if len(indices) > 1 else ""
+        # Pick suggested itself as the representative when it is in this
+        # group, not always indices[0] - otherwise converting the group that
+        # contains the suggested frame could silently convert a different
+        # (same-length) frame instead, and the pre-highlighted default below
+        # would not actually be the suggested entry.
+        rep_index = suggested if suggested in indices else indices[0]
+        rep = reports[rep_index]
+        shown = [f"#{i + 1}" for i in indices[:4]]
+        if len(indices) > 4:
+            shown.append(f"+{len(indices) - 4} more")
         items.append(
-            f"{rep['runs']} runs, {length} samples "
-            f"(~{rep['duration_us'] / 1000:.1f} ms){count_note}"
+            f"{', '.join(shown)}: {rep['runs']} runs, {length} samples "
+            f"(~{rep['duration_us'] / 1000:.1f} ms)"
         )
-        representative.append(indices[0])
+        representative.append(rep_index)
     default_pos = representative.index(suggested) if suggested in representative else 0
     choice = ui.menu(title, items, "Pick the candidate to convert.", default=default_pos)
     if choice is None:
@@ -325,15 +384,15 @@ def _choose_frame(info: dict, title: str = "Frame to convert") -> Optional[int]:
 def _save_frame(frame, cap, cfg, label: str) -> Optional[Path]:
     """Turn one frame into a .sub file, asking for the effective step."""
     step = float(cap.step_us)
-    effective = step + cfg.overhead_us
+    effective = step + cfg.overhead_for()
     report = parse.frame_report(frame, step)
     value = ui.ask_float(
         "Effective step in us",
         f"Frame: {report['runs']} runs, {report['total_samples']} samples, "
         f"{report['duration_us'] / 1000.0:.1f} ms, "
         f"shortest run {report['min_run_samples']} sample(s)\n\n"
-        f"Effective step = rxraw step ({step:g}) + firmware overhead "
-        f"({cfg.overhead_us:g}) = {effective:g} us.\n"
+        f"Effective step = rxraw step ({step:g}) + firmware overhead for "
+        f"{cfg.preset} ({cfg.overhead_for():g}) = {effective:g} us.\n"
         "Fine tune it if KAT does not decode the result.",
         effective,
     )
@@ -351,6 +410,10 @@ def _save_frame(frame, cap, cfg, label: str) -> Optional[Path]:
     sub_text = parse.pulses_to_sub(pulses, freq_hz, presets.sub_name(cfg.preset))
     name = f"sub_{cfg.freq_mhz:g}MHz_{cfg.preset}_{_stamp()}.sub"
     path = _write(cfg, name, sub_text)
+    # Freeze the overhead implied by the chosen effective step (value - raw rxraw
+    # step), not cfg.overhead_us: if the user fine-tuned `value` above, this still
+    # reconstructs the exact raw argument the capture used when replay subtracts it.
+    _write_tx_meta(path, float(value), float(value) - step)
     ui.msg(
         "Saved",
         f"{path}\n\n{len(pulses)} pulses, step {float(value):g} us, "
@@ -455,8 +518,8 @@ def cmd_capture(session: Session) -> None:
         if seconds is None or seconds <= 0:
             return
         step = ui.ask_int(
-            f"rxraw step in us (Enter = {cfg.rxraw_step_us})",
-            default=cfg.rxraw_step_us,
+            f"rxraw step in us (Enter = {cfg.step_for(preset)})",
+            default=cfg.step_for(preset),
             lo=10, hi=2000,
         )
         if step is None:
@@ -471,7 +534,7 @@ def cmd_capture(session: Session) -> None:
             "Get ready",
             f"Press and hold the fob button down for the WHOLE window.\n\n"
             f"Window: {seconds:g} s, {freq:g} MHz, preset {preset}, "
-            f"step {step} us (effective {step + cfg.overhead_us} us).\n\n"
+            f"step {step} us (effective {step + cfg.overhead_for()} us).\n\n"
             f"After you press OK a {lead:g} s countdown starts. Start pressing "
             f"when it says GO - the recording begins at that exact moment.",
         )
@@ -503,6 +566,7 @@ def cmd_capture(session: Session) -> None:
         result = save_frame_interactive(cap, cfg, label="rxraw capture")
         if result is RETRY:
             continue
+        _after_save(session, result)
         return
 
 
@@ -520,8 +584,8 @@ def cmd_capture_recraw(session: Session) -> None:
         if preset is None:
             return
         step = ui.ask_int(
-            f"rxraw step in us (Enter = {cfg.rxraw_step_us})",
-            default=cfg.rxraw_step_us, lo=10, hi=2000,
+            f"rxraw step in us (Enter = {cfg.step_for(preset)})",
+            default=cfg.step_for(preset), lo=10, hi=2000,
         )
         if step is None:
             return
@@ -538,12 +602,24 @@ def cmd_capture_recraw(session: Session) -> None:
             "Single triggered capture (recraw) - an alternative to the main "
             "rxraw time window.\n\n"
             f"{freq:g} MHz, preset {preset}, step {step} us "
-            f"(effective {step + cfg.overhead_us} us).\n\n"
+            f"(effective {step + cfg.overhead_for()} us).\n\n"
             "recraw's own trigger has no debounce - a stray noise sample can "
-            "still start it. This retries on the host side when that "
-            "happens; it does not change the firmware.\n\n"
-            "Press OK, then press the fob once the radio is waiting.",
+            "still start it, and every attempt rearms it within milliseconds "
+            "of the last, far faster than you can react. A countdown runs "
+            "next so your press has a fair chance of landing after it, "
+            "instead of racing the very first attempt.",
         )
+        # Without this, OK -> recraw was near-instant: recraw's trigger (no
+        # debounce, fires on the first HIGH sample) usually caught ambient
+        # noise before the operator could even reach for the fob, and every
+        # automatic retry rearmed just as fast (same lead-in cmd_capture
+        # already uses for rxraw, see module docstring's v0.2 note: "the
+        # press cannot land before the recording"). This alone did not fix
+        # the always-few-runs capture on at least one board - see
+        # config.Config.press_lead_s's neighbouring comment for what that
+        # turned out to be.
+        lead = float(getattr(cfg, "press_lead_s", 3.0))
+        ui.lead_in("recraw", "Get ready - press and hold the fob button.", lead)
         # recraw's wait is a blocking, indeterminate-length trigger wait, not
         # a fixed window - it does not fit ui.progress()'s gauge (built for
         # cmd_capture's known-length rxraw window, driven by a background
@@ -577,6 +653,7 @@ def cmd_capture_recraw(session: Session) -> None:
         result = save_frame_interactive(cap, cfg, label="recraw capture")
         if result is RETRY:
             continue
+        _after_save(session, result)
         return
 
 
@@ -611,8 +688,8 @@ def cmd_import_hex(session: Session) -> None:
         ui.msg("Empty dump", "No hex bytes were found in that file.")
         return
     step = ui.ask_int(
-        f"rxraw step the dump was captured with (Enter = {cfg.rxraw_step_us})",
-        default=cfg.rxraw_step_us,
+        f"rxraw step the dump was captured with (Enter = {cfg.step_for()})",
+        default=cfg.step_for(),
         lo=10, hi=2000,
     )
     if step is None:
@@ -628,8 +705,9 @@ def cmd_import_hex(session: Session) -> None:
         report=parse.capture_report(runs, cfg.buffer_bytes),
         freq_mhz=cfg.freq_mhz,
     )
-    save_frame_interactive(cap, cfg, label=f"import {getattr(path, 'name', 'pasted')}",
-                           allow_retry=False)
+    result = save_frame_interactive(cap, cfg, label=f"import {getattr(path, 'name', 'pasted')}",
+                                    allow_retry=False)
+    _after_save(session, result)
 
 
 def cmd_replay(session: Session) -> None:
@@ -653,8 +731,15 @@ def cmd_replay(session: Session) -> None:
         return
 
     text = path.read_text(encoding="utf-8", errors="replace")
+    # A capture tags its own saved .sub with the step it was built at (see
+    # _write_tx_meta) - prefer that over whatever is in Settings right now,
+    # since each protocol may need its own resolution (see README).
+    tagged = _read_tx_meta(path)
+    tagged_step = tagged[0] if tagged else None
+    tagged_overhead = tagged[1] if tagged else None
     try:
-        sample = replay.tx_plan(text, cfg)
+        sample = replay.tx_plan(text, cfg, step_us=tagged_step, step_source="tag",
+                                overhead_us=tagged_overhead)
     except Exception as exc:
         ui.msg("Cannot read .sub", f"{path.name}: {exc}")
         return
@@ -690,7 +775,9 @@ def cmd_replay(session: Session) -> None:
 
     try:
         plan = replay.tx_plan(text, cfg, freq_mhz=override_mhz,
-                              use_file_freq=use_file_freq)
+                              use_file_freq=use_file_freq,
+                              step_us=tagged_step, step_source="tag",
+                              overhead_us=tagged_overhead)
     except Exception as exc:
         ui.msg("Cannot read .sub", f"{path.name}: {exc}")
         return
@@ -702,7 +789,8 @@ def cmd_replay(session: Session) -> None:
         f"preset {plan.preset_key}, {plan.pulses} pulses -> {plan.bits} bits "
         f"-> {plan.bytes_total} bytes\n"
         f"{len(plan.chunks)} addraw chunk(s), {plan.duration_ms:.1f} ms\n"
-        f"playraw step {cfg.playraw_step_us} us"
+        f"step {plan.step_us:g} us (from {plan.step_source}), "
+        f"sending playraw {plan.firmware_step_us:g} (overhead subtracted - see README)"
     )
     if plan.warnings:
         body += "\n\n" + "\n".join(f"! {w}" for w in plan.warnings)
@@ -730,6 +818,45 @@ def cmd_replay(session: Session) -> None:
                    f"{parse.format_mhz(plan.freq_hz)}.{check}")
 
 
+def _calibration_pool(cap, cfg) -> Optional[tuple]:
+    """Pick a frame to calibrate from and pool it with its peers (frames of the
+    same length, i.e. the same repeated press) for a more reliable quantum
+    estimate than a single frame gives - see estimate_quantum's docstring on
+    why a single frame of a coarse capture can alias onto a 2x harmonic.
+    Shared by cmd_calibrate. Shows its own ui.msg and
+    returns None on any failure, else (frame index, pooled runs)."""
+    info = analyse_capture(cap, cfg)
+    best = info["suggested"]
+    if best is None:
+        ui.msg("No signal", "No frame with a carrier was found in this window.")
+        return None
+    choice = ui.menu(
+        "Frame to calibrate",
+        [f"Frame {best + 1} (suggested)", "Choose another frame..."],
+        "Pick the frame with the cleanest repetition.\n\n" + info["catalog"],
+        default=0,
+    )
+    if choice is None:
+        return None
+    if choice == 1:
+        best = _choose_frame(info, "Frame to calibrate")
+        if best is None:
+            return None
+
+    runs = info["frames"][best]
+    if not runs:
+        ui.msg("No signal", "That frame holds no pulses.")
+        return None
+    # Measure across the repeats of the same press, not just one frame: a
+    # single frame of a coarse capture is ambiguous (a 2x harmonic explains it
+    # just as well and would report a healthy step when it is far too big).
+    span = sum(run[1] for run in runs) or 1
+    peers = [f for f in info["frames"]
+             if f and 0.75 <= (sum(run[1] for run in f) or 1) / span <= 1.33]
+    pool = [run for frame in peers for run in frame] if len(peers) > 1 else runs
+    return best, pool
+
+
 def cmd_calibrate(session: Session) -> None:
     """Work out whether the rxraw step is right for the protocol on the fob."""
     cfg = session.cfg
@@ -740,7 +867,12 @@ def cmd_calibrate(session: Session) -> None:
         "2. Press and HOLD the fob button for the whole window.\n"
         "3. CATSUB measures the shortest pulse of the capture and tells you\n"
         "   whether the current sample step is fine, too fine or too coarse.\n\n"
-        "No need to know the protocol beforehand.",
+        "No need to know the protocol beforehand.\n\n"
+        f"Tip: set rxraw step low first (Settings, e.g. 50; now {cfg.step_for()}) and "
+        "calibrate overhead against that - it decodes more reliably than calibrating a "
+        "coarse step.\n\n"
+        f"Overhead is calibrated per preset, not globally - this measures and saves it "
+        f"for the CURRENT preset only ({cfg.preset}).",
     )
     seconds = ui.ask_float("Capture window in seconds", default=6.0)
     if seconds is None or seconds <= 0:
@@ -765,35 +897,10 @@ def cmd_calibrate(session: Session) -> None:
                             "window and check the frequency/preset.")
         return
 
-    info = analyse_capture(cap, cfg)
-    best = info["suggested"]
-    if best is None:
-        ui.msg("No signal", "No frame with a carrier was found in this window.")
+    picked = _calibration_pool(cap, cfg)
+    if picked is None:
         return
-    choice = ui.menu(
-        "Frame to calibrate",
-        [f"Frame {best + 1} (suggested)", "Choose another frame..."],
-        "Pick the frame with the cleanest repetition.\n\n" + info["catalog"],
-        default=0,
-    )
-    if choice is None:
-        return
-    if choice == 1:
-        best = _choose_frame(info, "Frame to calibrate")
-        if best is None:
-            return
-
-    runs = info["frames"][best]
-    if not runs:
-        ui.msg("No signal", "That frame holds no pulses.")
-        return
-    # Measure across the repeats of the same press, not just one frame: a
-    # single frame of a coarse capture is ambiguous (a 2x harmonic explains it
-    # just as well and would report a healthy step when it is far too big).
-    span = sum(run[1] for run in runs) or 1
-    peers = [f for f in info["frames"]
-             if f and 0.75 <= (sum(run[1] for run in f) or 1) / span <= 1.33]
-    pool = [run for frame in peers for run in frame] if len(peers) > 1 else runs
+    best, pool = picked
     measured = ui.confirm(
         "Known pulse length?",
         "Do you know the shortest pulse of this protocol?\n\n"
@@ -820,7 +927,7 @@ def cmd_calibrate(session: Session) -> None:
             nominal_long = None
 
     plan = parse.calibration_plan(
-        pool, float(cfg.rxraw_step_us), float(cfg.overhead_us),
+        pool, float(cfg.step_for()), float(cfg.overhead_for()),
         unit_us=nominal,
     )
     if plan is None:
@@ -838,12 +945,32 @@ def cmd_calibrate(session: Session) -> None:
             f"({plan['glitch_runs']} run(s) shorter than "
             f"{plan['min_unit_us']:.0f} us ignored as sampling glitches)"
         )
+    sane_vs_nominal = True
     if nominal:
         lines.append(f"Nominal shortest pulse:  {plan['unit_us']:.0f} us")
+        # A real repeated transmission and its nominal TE should land within a
+        # small factor of each other - not matching exactly (jitter, the
+        # overhead itself), but nowhere near as far off as what a capture that
+        # caught mostly silence/noise produces (one giant "run" of near the
+        # whole window, everything else filtered as glitches - the user's own
+        # report: 10 of 11 runs ignored, "measured" pulse in the thousands of
+        # us). Catch that BEFORE offering an overhead number built on it.
+        ratio = plan["measured_unit_us"] / nominal if nominal else 0
+        if not (0.3 <= ratio <= 3.0):
+            sane_vs_nominal = False
+            lines.append(
+                f"! Measured ({plan['measured_unit_us']:.0f} us) and nominal "
+                f"({nominal:.0f} us) are wildly different - this capture "
+                "likely did not catch a real repeated signal at all (mostly "
+                "noise/silence, wrong frame picked, or a frequency/preset "
+                "mismatch), not an overhead problem. Recapture and re-pick "
+                "the frame before trusting anything below."
+            )
     lines += [
         "",
         f"Samples per pulse now:  {plan['per_unit']:.2f}  "
-        f"(rxraw step {cfg.rxraw_step_us} us)",
+        f"(effective step {cfg.step_for() + cfg.overhead_for():g} us = "
+        f"rxraw {cfg.step_for()} + overhead {cfg.overhead_for():g} for {cfg.preset})",
         "Healthy range:          3 - 12 samples per pulse",
     ]
     if not plan["reliable"]:
@@ -858,11 +985,11 @@ def cmd_calibrate(session: Session) -> None:
             "",
             f"! The suggested step ({plan['raw_step_us']}) is only that low because "
             f"it was clamped - effective step = raw + overhead can never go below "
-            f"~1 + overhead ({cfg.overhead_us:g} us), so the step this protocol "
+            f"~1 + overhead ({cfg.overhead_for():g} us), so the step this protocol "
             "wants is not reachable with your CURRENT overhead at all. This "
-            "points at overhead_us itself being wrong, not at the step. Do not "
-            "save this suggestion; recalibrate overhead first (ideally with the "
-            "te_long cross-check above, on a precisely-timed fob).",
+            f"points at the overhead for {cfg.preset} itself being wrong, not at "
+            "the step. Do not save this suggestion; recalibrate overhead first "
+            "(ideally with the te_long cross-check above, on a precisely-timed fob).",
         ]
     if plan["advice"] == "ok":
         lines += ["", "Verdict: the current step is right for this protocol."]
@@ -898,14 +1025,14 @@ def cmd_calibrate(session: Session) -> None:
     # pulse by a constant factor rather than adding noise).
     overhead_suggestion = None
     quantum = plan.get("quantum_samples") or 0
-    if nominal and quantum > 0:
+    if nominal and quantum > 0 and sane_vs_nominal:
         correct_step = nominal / quantum
-        overhead_suggestion = correct_step - cfg.rxraw_step_us
+        overhead_suggestion = correct_step - cfg.step_for()
         lines += [
             "",
-            f"Overhead check: at the current rxraw step ({cfg.rxraw_step_us:g} us), "
+            f"Overhead check: at the current rxraw step ({cfg.step_for():g} us), "
             f"matching {nominal:.0f} us exactly needs overhead = "
-            f"{overhead_suggestion:.2f} us (now {cfg.overhead_us:g} us).",
+            f"{overhead_suggestion:.2f} us (now {cfg.overhead_for():g} us for {cfg.preset}).",
         ]
         if overhead_suggestion < 0:
             lines.append(
@@ -927,8 +1054,18 @@ def cmd_calibrate(session: Session) -> None:
                 [count for _, count in pool], expected_long_samples)
             if long_samples:
                 correct_step_long = nominal_long / long_samples
-                overhead_long = correct_step_long - cfg.rxraw_step_us
-                tolerance = max(1.0, 0.1 * cfg.rxraw_step_us)
+                overhead_long = correct_step_long - cfg.step_for()
+                # Tolerate the disagreement a plain +-1-sample quantization error on each
+                # anchor would cause, not a fixed fraction of the raw step. overhead =
+                # T_nom/n - raw, so a one-sample miss in n shifts it by ~(T_nom/n)/n =
+                # effective_step / n: large when a pulse spans few samples (coarse step),
+                # small when it spans many. The old fixed 10%-of-raw tolerance ignored this
+                # and, at coarse steps, rejected anchors that actually agreed. A true 2x
+                # alias (the failure this guard is for) is a ~one-whole-effective-step
+                # disagreement - much bigger than this (1/n_short + 1/n_long < 1 for any
+                # usable capture) - so it is still caught. correct_step is the effective
+                # step both anchors imply when they agree (nominal / quantum_samples).
+                tolerance = max(1.0, correct_step * (1.0 / quantum + 1.0 / long_samples))
                 agrees = abs(overhead_long - overhead_suggestion) <= tolerance
                 lines += [
                     f"Cross-check from the long pulse ({nominal_long:.0f} us, "
@@ -954,31 +1091,28 @@ def cmd_calibrate(session: Session) -> None:
     ui.msg("Result", "\n".join(lines))
 
     if (overhead_suggestion is not None and overhead_suggestion >= 0
-            and abs(overhead_suggestion - cfg.overhead_us) > 0.1
+            and abs(overhead_suggestion - cfg.overhead_for()) > 0.1
             and ui.confirm("Save overhead",
-                           f"Set firmware overhead to {overhead_suggestion:.2f} us?\n"
-                           f"(now {cfg.overhead_us:g} us)")):
-        cfg.overhead_us = round(overhead_suggestion, 2)
+                           f"Set firmware overhead for {cfg.preset} to "
+                           f"{overhead_suggestion:.2f} us?\n"
+                           f"(now {cfg.overhead_for():g} us)")):
+        cfg.set_overhead(round(overhead_suggestion, 2))
         config.save(cfg)
-        ui.msg("Saved", f"overhead_us = {cfg.overhead_us:g} us.\n\n"
+        ui.msg("Saved", f"overhead for {cfg.preset} = {cfg.overhead_for():g} us.\n\n"
                         "Capture a fob again and run Decode to confirm KAT "
                         "still reads it.")
 
     if plan["advice"] == "ok" or plan.get("unreachable"):
         return
-    new_step = int(round(plan["effective_step_us"] - cfg.overhead_us))
-    if new_step == int(cfg.rxraw_step_us):
+    new_step = int(round(plan["effective_step_us"] - cfg.overhead_for()))
+    if new_step == int(cfg.step_for()):
         return
-    if not ui.confirm("Save", f"Set rxraw step to {new_step} us?"):
+    if not ui.confirm("Save", f"Set rxraw step for {presets.mod_key(cfg.preset)} to {new_step} us?"):
         return
-    cfg.rxraw_step_us = new_step
-    if ui.confirm("playraw step",
-                  f"Also set the playraw step to {new_step} us?\n"
-                  f"(now {cfg.playraw_step_us} us)"):
-        cfg.playraw_step_us = new_step
+    cfg.set_step(new_step)
     config.save(cfg)
-    ui.msg("Saved", f"rxraw step = {new_step} us "
-                    f"(effective {new_step + cfg.overhead_us:.0f} us).\n\n"
+    ui.msg("Saved", f"rxraw step for {presets.mod_key(cfg.preset)} = {new_step} us "
+                    f"(effective {new_step + cfg.overhead_for():.0f} us).\n\n"
                     "Capture a fob again and run Decode to confirm KAT still "
                     "reads it.")
 
@@ -1014,6 +1148,36 @@ def cmd_decode(session: Session) -> None:
         path = Path(name).expanduser()
     else:
         path = subs[index]
+    _decode_and_next(session, path)
+
+
+def _after_save(session: Session, result) -> None:
+    """Offer to decode right after a .sub is saved, so it is not a separate trip
+    through the menu. A no-op for RETRY, a raw-dump-only save, or a cancelled one."""
+    if isinstance(result, tuple) and result[0] == "saved":
+        path = result[1]
+        if ui.confirm("Decode with KAT?", f"Decode {path.name} with KAT now?"):
+            _decode_and_next(session, path)
+
+
+def _decode_and_next(session: Session, path: Path) -> None:
+    """Decode `path` with KAT and, on success, offer to build/send the next code.
+    Shared by cmd_decode's own file picker and _after_save's post-capture prompt."""
+    cfg = session.cfg
+    try:  # KAT is optional - the rest of the tool must work without it
+        try:
+            from . import katcli
+        except ImportError:
+            import katcli
+    except Exception as exc:
+        ui.msg("KAT not available", f"Cannot import katcli: {exc}")
+        return
+
+    version = katcli.version(cfg.kat_path)
+    if not version:
+        ui.msg("KAT not found", f"Set the KAT binary path in Settings "
+                                f"(currently {cfg.kat_path!r}).")
+        return
     if not path.exists():
         ui.msg("Missing file", str(path))
         return
@@ -1027,10 +1191,133 @@ def cmd_decode(session: Session) -> None:
         return
     lines = [f"{i + 1}. {item}" for i, item in enumerate(decodes)]
     ui.msg("Decoded", "\n".join(lines))
-    # emit-next deliberately left out here: it generates the next rolling
-    # code for TRANSMISSION, which is out of scope while this build is
-    # decode-only (playraw's own timing isn't calibrated yet - see main()'s
-    # item list). katcli.emit_next still exists and works on its own.
+
+    # Next code via KAT's own --emit-next (shipped upstream in KAT v1.37.0, after this
+    # tool's own playraw TX was disabled for being uncalibrated - see main()'s item list).
+    # It writes a RAW .sub of what KAT would transmit; send it with KAT's own radio
+    # (Flipper/HackRF/etc, already calibrated there), not with this tool's playraw.
+    if not ui.confirm("Next code", "Generate the next rolling code with KAT (--emit-next)?"):
+        return
+    button = ui.ask("Button (optional)", "lock / unlock / trunk / panic, or blank for the captured one")
+    steps = ui.ask_int("Steps ahead", "How many presses ahead? (1 = the next code)", default=1, lo=1, hi=256)
+    if steps is None:
+        return
+    out = _work(cfg) / f"{path.stem}_next.sub"
+    ok, msg = katcli.emit_next(cfg.kat_path, str(path), str(out), button or None, steps)
+    if not ok:
+        if "cannot resend" in msg:
+            # KAT decoded the protocol but has no key/encoder for this specific remote
+            # (a receive-only decoder, or an unknown manufacturer key) - there is no "next"
+            # code to generate. The captured .sub is still a valid recording of the exact
+            # code it was captured with, so it can be sent again as-is (a plain replay) -
+            # just note that the car may already have seen that exact code and reject it.
+            ui.msg("Replay only", f"{msg}\n\nKAT cannot generate a fresh next code for this "
+                                   "capture (no key/encoder for this remote). The captured "
+                                   f"{path.name} can still be resent as-is - same code, no "
+                                   "rolling-code advance - but the car may reject it if that "
+                                   "exact code was already used.")
+        else:
+            ui.msg("KAT error", msg)
+        return
+    # --count > 1 chains several codes, each one press further than the last; KAT names every
+    # one "<out stem> (cnt i).<ext>" (even i=1 - the plain `out` path is never written when
+    # steps > 1). Take the highest one it actually wrote: a known decode-back quirk (see
+    # headless.rs) can stop the chain early, so fewer than `steps` may exist. Delete the rest -
+    # each is still a valid, single-use code, and leaving them on disk would be exactly the
+    # "unused but unsendable" risk this flow otherwise avoids for a single next code.
+    if steps > 1:
+        chain = {}
+        for i in range(1, steps + 1):
+            candidate = out.with_name(f"{out.stem} (cnt {i}){out.suffix}")
+            if candidate.exists():
+                chain[i] = candidate
+        if not chain:
+            ui.msg("KAT error", f"{msg}\n\n(no code in the requested chain could be verified)")
+            return
+        best = max(chain)
+        if best < steps:
+            ui.msg("Fewer codes than asked", f"{msg}\n\nOnly got to step {best} of {steps} "
+                                              "(KAT's decoder could not confirm the rest - see above).")
+        out = chain.pop(best)
+        for leftover in chain.values():
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+    # Tag the generated .sub with the SOURCE capture's own step (same protocol/timing),
+    # falling back to the current effective step if the source had no tag - so a kept copy
+    # replays at the right resolution later, the same as any other saved .sub (see
+    # _write_tx_meta/_read_tx_meta), instead of silently falling back to whatever is in
+    # Settings at replay time.
+    src_meta = _read_tx_meta(path)
+    src_step = src_meta[0] if src_meta else None
+    src_overhead = src_meta[1] if src_meta else None
+    # Propagate the source's (step, overhead) pair so the emitted code replays at the same
+    # resolution; fall back to the current config pair when the source had no tag.
+    _write_tx_meta(
+        out,
+        src_step if src_step is not None else cfg.effective_step_us,
+        src_overhead if src_overhead is not None else cfg.overhead_for(),
+    )
+    # A rolling code is single-use: an unsent _next.sub left lying around is a code the car
+    # has never seen but you may never send either, so don't keep it unless asked. (Note: the
+    # source .sub can still generate a fresh next code later regardless of this one's fate.)
+    # "Send now" transmits it with THIS tool's own (EXPERIMENTAL, uncalibrated - see README)
+    # playraw, right here, then deletes it either way: a one-time, not-kept transmission.
+    choice = ui.menu(
+        "Next code",
+        ["Send now (this tool's playraw, EXPERIMENTAL, one-time)", "Keep file", "Discard"],
+        msg,
+    )
+    if choice is None or choice == 2:
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        return
+    if choice == 1:
+        ui.msg("Saved", f"{out}\n\nLoad it in KAT (:load), send it from Replay .sub here, or "
+                        "use another radio.")
+        return
+
+    # choice == 0: send now. Reuse the SOURCE capture's own tagged step (if any), since the
+    # next code is built from the same protocol/timing - see _read_tx_meta/_write_tx_meta.
+    try:
+        sub_text = out.read_text(encoding="utf-8", errors="replace")
+        plan = replay.tx_plan(sub_text, cfg, step_us=src_step, step_source="tag",
+                              overhead_us=src_overhead)
+    except Exception as exc:
+        ui.msg("Cannot read .sub", f"{out.name}: {exc}")
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        return
+    body = (
+        f"{parse.format_mhz(plan.freq_hz)} (from {plan.freq_source}), preset {plan.preset_key}\n"
+        f"step {plan.step_us:g} us (from {plan.step_source}), "
+        f"sending playraw {plan.firmware_step_us:g} (overhead subtracted - see README)\n"
+        "This tool's playraw is EXPERIMENTAL and uncalibrated (see README) - it may not "
+        "decode back correctly."
+    )
+    if plan.warnings:
+        body += "\n\n" + "\n".join(f"! {w}" for w in plan.warnings)
+    if ui.confirm("Transmit", body + "\n\nSend it now?"):
+        try:
+            radio = session.radio()
+            replay.transmit(radio, cfg, sub_text, plan=plan)
+        except RadioError as exc:
+            session.drop()
+            ui.msg("Radio error", str(exc))
+        except Exception as exc:
+            ui.msg("Transmit failed", f"{type(exc).__name__}: {exc}")
+        else:
+            ui.msg("Sent", f"{plan.pulses} pulses transmitted from {out.name}.")
+    # One-time either way: sent or not, a next code that isn't kept doesn't stay on disk.
+    try:
+        out.unlink()
+    except OSError:
+        pass
 
 
 def _settings_rows(cfg) -> List[str]:
@@ -1040,10 +1327,10 @@ def _settings_rows(cfg) -> List[str]:
         f"Baud rate: {cfg.baud}",
         f"Frequency: {cfg.freq_mhz:g} MHz",
         f"Preset: {cfg.preset}",
-        f"rxraw step: {cfg.rxraw_step_us} us (effective "
-        f"{cfg.rxraw_step_us + cfg.overhead_us} us)",
-        f"Firmware overhead: {cfg.overhead_us} us",
-        f"playraw step: {cfg.playraw_step_us} us",
+        f"rxraw step ({presets.mod_key(cfg.preset)}): {cfg.step_for()} us (effective "
+        f"{cfg.step_for() + cfg.overhead_for():g} us)",
+        f"Firmware overhead ({cfg.preset}): {cfg.overhead_for():g} us",
+        f"TX overhead trim: {cfg.tx_overhead_trim_us:g} us (playraw only)",
         f"Buffer: {cfg.buffer_bytes} bytes / max {cfg.addraw_max_bytes} bytes per addraw",
         f"Frame gap: {getattr(cfg, 'min_gap_samples', 400)} samples",
         f"Press countdown: {getattr(cfg, 'press_lead_s', 3.0):g} s",
@@ -1083,22 +1370,42 @@ def cmd_settings(session: Session) -> None:
             if value is not None:
                 cfg.preset = value
         elif index == 4:
-            value = ui.ask_int("rxraw step in us", default=cfg.rxraw_step_us,
-                               lo=10, hi=2000)
+            # Stored per modulation (cfg.step_for/set_step): switching preset above
+            # switches which value this edits only when it crosses ASK/FSK.
+            value = ui.ask_int(
+                f"rxraw step for {presets.mod_key(cfg.preset)} in us",
+                "Calibrated separately for ASK and FSK - switching preset above "
+                "only switches which value this edits when it crosses modulations.",
+                default=cfg.step_for(), lo=10, hi=2000)
             if value:
-                cfg.rxraw_step_us = value
+                cfg.set_step(value)
         elif index == 5:
             # ask_float, not ask_int: a calibrated overhead is rarely a whole
             # number (e.g. 6.43 us) and used to get silently rounded here.
             # ask_float has no lo/hi (unlike ask_int), so check the range here.
-            value = ui.ask_float("Firmware overhead in us", default=cfg.overhead_us)
+            # Stored per preset (cfg.overhead_for/set_overhead): mostly the
+            # CC1101's own demodulator group delay, which depends on that
+            # preset's deviation/RXBW, not a single firmware constant.
+            value = ui.ask_float(
+                f"Firmware overhead for {cfg.preset} in us",
+                "Calibrated separately for each preset - switching preset "
+                "above switches which value this edits.",
+                default=cfg.overhead_for(),
+            )
             if value is not None and 0 <= value <= 200:
-                cfg.overhead_us = float(value)
+                cfg.set_overhead(float(value))
         elif index == 6:
-            value = ui.ask_int("playraw step in us", default=cfg.playraw_step_us,
-                               lo=10, hi=2000)
-            if value:
-                cfg.playraw_step_us = value
+            value = ui.ask_float(
+                "TX overhead trim in us",
+                "Manual correction added on top of the firmware overhead above, for "
+                "playraw only (rxraw/recraw never see this). If a replay consistently "
+                "plays too slow, raise this; too fast, lower it (negative is fine). "
+                "There is no TX calibration yet (see README's Limits) - this is a "
+                "manual fudge factor, not a measured value.",
+                default=cfg.tx_overhead_trim_us,
+            )
+            if value is not None and -200 <= value <= 200:
+                cfg.tx_overhead_trim_us = float(value)
         elif index == 7:
             value = ui.ask_int("RECORDINGBUFFERSIZE (bytes)", default=cfg.buffer_bytes,
                                lo=128, hi=8192)
@@ -1112,8 +1419,8 @@ def cmd_settings(session: Session) -> None:
             value = ui.ask_int(
                 "Gap that separates two transmissions (samples)",
                 "A LOW run this long ends a frame. Lower = more frames found.\n"
-                f"At {cfg.rxraw_step_us + cfg.overhead_us} us per sample, "
-                f"400 samples = {(cfg.rxraw_step_us + cfg.overhead_us) * 400 / 1000:.0f} ms.",
+                f"At {cfg.step_for() + cfg.overhead_for():g} us per sample, "
+                f"400 samples = {(cfg.step_for() + cfg.overhead_for()) * 400 / 1000:.0f} ms.",
                 default=getattr(cfg, "min_gap_samples", 400), lo=20, hi=100000)
             if value:
                 cfg.min_gap_samples = value
@@ -1186,15 +1493,16 @@ def main(argv: Optional[list] = None) -> int:
         ui.reset()
 
     session = Session(cfg)
-    # Decode-only for now: TX (Replay .sub / emit-next) is taken out of the
-    # menu until playraw's own timing is calibrated the same way rxraw's is -
-    # right now a replayed .sub comes out with scattered, wrong pulse widths
-    # (see cmd_replay/parse.pulses_to_tx_bytes, still in the code but
-    # unreachable from here on purpose).
+    # "Replay .sub" (this tool's own playraw TX) is back, but EXPERIMENTAL:
+    # playraw's own timing has never been calibrated the way rxraw's has (see
+    # the README's Limits) - it may still come out scattered. --emit-next
+    # (in cmd_decode) remains the safe path: it writes the next code as a
+    # .sub for KAT's OWN already-calibrated radio to send, not for playraw.
     items = [
         "Capture (rxraw) -> .sub",
         "Capture (recraw, single trigger) -> .sub",
         "Import hex dump -> .sub",
+        "Replay .sub (EXPERIMENTAL, uncalibrated)",
         "Calibrate timing",
         "Decode with KAT",
         "Settings",
@@ -1204,17 +1512,18 @@ def main(argv: Optional[list] = None) -> int:
         0: cmd_capture,
         1: cmd_capture_recraw,
         2: cmd_import_hex,
-        3: cmd_calibrate,
-        4: cmd_decode,
-        5: cmd_settings,
+        3: cmd_replay,
+        4: cmd_calibrate,
+        5: cmd_decode,
+        6: cmd_settings,
     }
     try:
         while True:
             body = (
                 f"{cfg.port} @ {cfg.baud} baud\n"
                 f"{cfg.freq_mhz:g} MHz, preset {cfg.preset}, "
-                f"rxraw step {cfg.rxraw_step_us} us "
-                f"(effective {cfg.rxraw_step_us + cfg.overhead_us} us)\n"
+                f"rxraw step {cfg.step_for()} us "
+                f"(effective {cfg.step_for() + cfg.overhead_for():g} us)\n"
                 f"work dir: {cfg.work_dir}\n"
                 f"UI backend: {ui.backend()}"
             )

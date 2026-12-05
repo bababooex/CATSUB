@@ -96,6 +96,17 @@ def test_config():
         out = config.save(cfg, p)
         check("save writes new key names", '"rxraw_step_us"' in out.read_text(), out)
 
+        check("mod_key tells ASK/FSK apart", presets.mod_key("OOK650") == "ASK"
+              and presets.mod_key("FM238") == "FSK")
+        cfg.preset = "OOK650"
+        check("step_for falls back to rxraw_step_us", cfg.step_for() == 40, cfg.step_for())
+        cfg.set_step(55)
+        check("set_step only changes OOK650's modulation (ASK)", cfg.step_for() == 55, cfg.step_for())
+        cfg.preset = "FM238"
+        check("FSK step is unaffected by the ASK calibration", cfg.step_for() == 40, cfg.step_for())
+        check("step_for(preset) reads another preset's modulation without switching",
+              cfg.step_for("OOK650") == 55, cfg.step_for("OOK650"))
+
 
 # ------------------------- save flow (the old dead end) ----------------------
 

@@ -163,9 +163,26 @@ class Radio:
         blocks indefinitely waiting for a real trigger and prints nothing
         while waiting, so cmd()'s "silence == done" (_read_until_quiet)
         would return right after its initial echo - long before the actual
-        capture happens - and the reply would be read far too early."""
+        capture happens - and the reply would be read far too early.
+
+        Any bytes already sitting in the OS read buffer before `command` is
+        even sent are necessarily leftover from an earlier exchange (this
+        call hasn't written anything yet) - and since the marker ("complete")
+        is the same word every recraw cycle ends with, an unread tail from a
+        PREVIOUS cycle would otherwise satisfy the search instantly, before
+        this new recraw has had any chance to actually trigger. That silently
+        turns every retry into a re-read of whatever was last captured
+        (reproducibly the same run/sample count) instead of ever waiting for
+        a fresh press. Discard whatever is pending right now - it cannot be
+        part of this command's reply - before writing it."""
         limit = self.timeout if timeout is None else timeout
         ser = self._port()
+        stale = self._pending(ser)
+        if stale:
+            try:
+                ser.read(stale)
+            except Exception as exc:
+                raise RadioError(f"Read failed on {self.port}: {exc}") from exc
         self.write(command)
         deadline = time.monotonic() + limit
         chunks: List[bytes] = []

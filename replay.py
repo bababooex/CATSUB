@@ -1,8 +1,16 @@
 """Transmit direction: .sub -> pulses -> bits -> addraw chunks -> playraw.
 
 The CC1101 in async mode just plays back a bit stream, so a .sub file is turned
-into one bit per `playraw_step_us`, packed MSB-first into bytes, uploaded with
-`addraw` (in chunks that fit the firmware buffer) and transmitted by `playraw`.
+into one bit per effective step (a capture's own tagged step, or else
+`cfg.effective_step_us` - the same rxraw_step_us + overhead rxraw/recraw use;
+there is no separate playraw step setting, see config.py), packed MSB-first
+into bytes, uploaded with `addraw` (in chunks that fit the firmware buffer)
+and transmitted by `playraw` - with the assumed TX overhead subtracted from
+the step before it is sent as `playraw`'s own argument, so the firmware does
+not add that overhead a second time (see `tx_plan`'s comment on `step_us` vs
+`firmware_step_us`; this is a best-effort estimate reusing rxraw's calibrated
+overhead, not an independently measured TX calibration - see the README's
+Limits).
 
 Frequency handling (why replays used to go out on the wrong carrier):
   - the `Frequency:` line of the .sub is normalised (Hz / kHz / MHz) instead of
@@ -42,6 +50,16 @@ class TxPlan:
     file_freq_hz: int = 0
     freq_source: str = "file"
     warnings: List[str] = field(default_factory=list)
+    # The EFFECTIVE step (real us/bit) the bits above were built at - same meaning as a
+    # capture's own tagged step (rxraw_step + overhead) - and where it came from: tag
+    # (cli._read_tx_meta) | settings | override.
+    step_us: float = 0.0
+    step_source: str = "settings"
+    # The RAW argument actually sent to `playraw` (step_us minus the assumed TX overhead -
+    # see tx_plan). Separate from step_us because the firmware re-adds its own overhead to
+    # whatever raw number it is given; sending it step_us directly would add that overhead
+    # on top of the overhead already baked into step_us, stretching every pulse.
+    firmware_step_us: float = 0.0
 
     @property
     def bytes_total(self) -> int:
@@ -62,12 +80,27 @@ class TxPlan:
 
 
 def tx_plan(sub_text: str, cfg, freq_mhz: Optional[float] = None,
-            use_file_freq: bool = True) -> TxPlan:
+            use_file_freq: bool = True, step_us: Optional[float] = None,
+            step_source: str = "settings",
+            overhead_us: Optional[float] = None) -> TxPlan:
     """Turn .sub text into the exact payload that will be uploaded.
 
     `freq_mhz` (explicit override) wins; otherwise the frequency from the .sub
     is used unless `use_file_freq` is False, in which case the one from the
     settings is used.
+
+    `step_us` (explicit override, e.g. this capture's own tagged step - see
+    cli._read_tx_meta) wins over `cfg.effective_step_us`; `step_source` is just
+    for display (it does not change what is built).
+
+    `overhead_us` (explicit override, the overhead that was in effect when
+    `step_us` was tagged - see cli._read_tx_meta) wins over the calibrated
+    overhead for `preset_key` for the firmware_step below. It MUST pair with
+    the tagged step: the step is raw + that overhead, so subtracting the SAME
+    overhead back out reconstructs the raw argument the capture used (see
+    below). Falling back to the live overhead here is what let a later
+    overhead change in Settings skew the TX timing of every previously-tagged
+    .sub.
     """
     freq_hz, preset_name, pulses = parse.sub_to_pulses(sub_text)
     if not pulses:
@@ -97,13 +130,75 @@ def tx_plan(sub_text: str, cfg, freq_mhz: Optional[float] = None,
             f"settings say {parse.format_mhz(cfg_hz)}."
         )
 
-    bits = parse.pulses_to_bits(pulses, cfg.playraw_step_us)
+    # Unlike frequency, the preset/modulation has no override - a .sub whose Preset: line this
+    # tool does not recognise (a Flipper preset it has no entry for in presets.py, a custom one,
+    # or a missing line) silently falls back to cfg.preset below, which may be the wrong
+    # modulation entirely. Warn instead of transmitting on a guessed modulation.
+    preset_key = presets.preset_for_sub(preset_name)
+    if preset_key is None:
+        warnings.append(
+            (f"The .sub file's preset ({preset_name!r}) is not one this tool recognises"
+             if preset_name else "The .sub file has no Preset: line")
+            + f" - falling back to the settings preset ({cfg.preset}), which may be the wrong modulation."
+        )
+        preset_key = cfg.preset
+
+    # `step` is the EFFECTIVE us/bit (same meaning as a tagged capture's own step: raw rxraw
+    # argument + overhead) - that is the right divisor for turning real pulse durations back
+    # into a bit count, because that is exactly how they were built from the capture in the
+    # first place (see cli.py's save flow: runs_to_pulses(frame, effective_step)).
+    #
+    # The firmware's playraw loop (digitalWrite(gdo0, bitRead(...)); delayMicroseconds(raw_arg))
+    # is the same shape as rxraw/recraw's (bitWrite(..., digitalRead(gdo0)); delayMicroseconds(
+    # raw_arg)) - same delayMicroseconds(raw_arg) call either way - so it is assumed to add
+    # about the same overhead already calibrated for rxraw on this preset (not independently
+    # calibrated - see README). Sending `step` itself as the raw argument would have the
+    # firmware add that overhead AGAIN on top of the one already folded into `step`, stretching
+    # every bit; subtracting it back out here cancels that, the same way it would cancel if you
+    # replayed a raw buffer with rxraw's own raw argument (same bit count, same real overhead on
+    # both ends) instead of going through a .sub's effective, overhead-inclusive durations.
+    #
+    # preset_key (not cfg.preset) both here and for the fallback overhead below: this
+    # transmission tunes to preset_key (see configure_tx call in transmit()), and overhead is
+    # mostly the CC1101's own demodulator group delay for that preset's deviation/RXBW, not a
+    # firmware constant - using cfg.preset's calibration here would be wrong whenever the .sub's
+    # own preset differs from whatever happens to be selected in Settings right now.
+    step = (float(step_us) if step_us is not None
+            else float(cfg.step_for(preset_key)) + cfg.overhead_for(preset_key))
+    # The overhead to subtract must be the one `step` was built with, not whatever is in
+    # Settings now: `step` = raw + overhead_at_tag_time, so `step - overhead_at_tag_time`
+    # gives back exactly the raw argument the capture used, and the firmware re-adds its own
+    # (physically identical) overhead on playback - reproducing the capture timing without
+    # ever needing to know that overhead's true value (it cancels). A tagged .sub carries
+    # that overhead (overhead_us here); only an untagged/old-format .sub falls back to the
+    # live calibrated overhead for preset_key, which is the pre-fix behaviour.
+    overhead = float(overhead_us) if overhead_us is not None else cfg.overhead_for(preset_key)
+    # cfg.tx_overhead_trim_us stays LIVE on purpose (not frozen into the tag): it is the
+    # user's manual "nudge until the replay sounds right" TX correction, so a later change
+    # must apply to every file, unlike the per-capture overhead above.
+    firmware_step = max(1.0, step - overhead - float(cfg.tx_overhead_trim_us))
+    bits = parse.pulses_to_bits(pulses, step)
     tx_bytes = parse.build_tx_bytes(bits, filler_bytes=1)
+    # playraw plays back the SAME fixed-size bigrecordingbuffer[] the firmware uses for
+    # rxraw/recraw (RECORDINGBUFFERSIZE, cfg.buffer_bytes) - addraw happily uploads more
+    # bytes than that, but the firmware's playraw loop only iterates over the first
+    # buffer_bytes of them, silently dropping the rest. A finer step needs more bytes for
+    # the same real duration, so this is easy to hit without the step itself looking wrong -
+    # warn here instead of letting the transmission come out truncated and too fast.
+    buffer_bytes = int(getattr(cfg, "buffer_bytes", 1024))
+    if len(tx_bytes) > buffer_bytes:
+        warnings.append(
+            f"This transmission needs {len(tx_bytes)} bytes, more than the firmware's "
+            f"RECORDINGBUFFERSIZE ({buffer_bytes}) - playraw will only send the first "
+            f"{buffer_bytes} and cut the rest off. Use a coarser step (larger rxraw "
+            "step/effective step) or raise buffer_bytes in Settings to match your "
+            "firmware's actual #define."
+        )
     chunks = parse.bytes_to_addraw_chunks(tx_bytes, cfg.addraw_max_bytes)
     return TxPlan(
         freq_hz=freq_hz,
         preset_name=preset_name,
-        preset_key=presets.preset_for_sub(preset_name) or cfg.preset,
+        preset_key=preset_key,
         pulses=len(pulses),
         bits=len(bits),
         duration_us=sum(duration for _, duration in pulses),
@@ -111,20 +206,30 @@ def tx_plan(sub_text: str, cfg, freq_mhz: Optional[float] = None,
         file_freq_hz=file_freq_hz,
         freq_source=source,
         warnings=warnings,
+        step_us=step,
+        step_source=step_source if step_us is not None else "settings",
+        firmware_step_us=firmware_step,
     )
 
 
 def transmit(radio, cfg, sub_text: str, freq_mhz: Optional[float] = None,
              plan: Optional[TxPlan] = None, use_file_freq: bool = True,
-             on_progress=None) -> TxPlan:
+             step_us: Optional[float] = None, on_progress=None) -> TxPlan:
     """Upload the plan and fire it once with playraw.
 
     `freq_mhz` overrides the frequency used for the transmission; by default
-    the frequency from the .sub file is used.
+    the frequency from the .sub file is used. Same for `step_us` and
+    `cfg.effective_step_us` - see `tx_plan`.
     """
     if plan is None:
-        plan = tx_plan(sub_text, cfg, freq_mhz, use_file_freq=use_file_freq)
+        plan = tx_plan(sub_text, cfg, freq_mhz, use_file_freq=use_file_freq, step_us=step_us)
     capture.configure_tx(radio, plan.freq_mhz, plan.preset_key)
+    # addraw/playraw share the firmware's one fixed-size buffer with rxraw/
+    # recraw (see capture.py's module docstring) - without clearing it first,
+    # leftover bytes from a previous addraw/playraw can still be in there and
+    # get sent along with (or instead of) this upload, audible as extra/wrong
+    # transmissions.
+    radio.cmd("flush", idle=0.15)
 
     total = len(plan.chunks)
     for index, chunk in enumerate(plan.chunks, 1):
@@ -144,5 +249,8 @@ def transmit(radio, cfg, sub_text: str, freq_mhz: Optional[float] = None,
     if callable(set_mhz):
         set_mhz(plan.freq_mhz)
 
-    radio.cmd(f"playraw {cfg.playraw_step_us}", idle=1.0, timeout=10.0)
+    # plan.firmware_step_us (not plan.step_us): the raw argument, with the assumed TX
+    # overhead already subtracted out so the firmware does not add it a second time - see
+    # tx_plan's comment on the two numbers.
+    radio.cmd(f"playraw {plan.firmware_step_us:g}", idle=1.0, timeout=10.0)
     return plan

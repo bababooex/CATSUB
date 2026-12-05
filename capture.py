@@ -122,7 +122,7 @@ def capture_recraw_with_retry(
     host-side safety net (retry on a bad-looking result) around it.
     `on_attempt(attempt, max_attempts)` is called before each try.
     """
-    step = int(step_us if step_us is not None else cfg.rxraw_step_us)
+    step = int(step_us if step_us is not None else cfg.step_for())
     freq = float(freq_mhz if freq_mhz is not None else cfg.freq_mhz)
     gap = int(min_gap_samples if min_gap_samples is not None
               else getattr(cfg, "min_gap_samples", 400))
@@ -140,10 +140,11 @@ def capture_recraw_with_retry(
         payload = hex_payload(text)
         runs = parse.hex_to_runs(payload)
         frames = parse.split_frames(runs, gap)
+        report = parse.capture_report(runs, cfg.buffer_bytes)
         last = Capture(
             runs=runs, frames=frames, hex_text=payload, step_us=step,
-            seconds=0.0, report=parse.capture_report(runs, cfg.buffer_bytes),
-            freq_mhz=freq, started_at=time.monotonic(),
+            seconds=0.0, report=report, freq_mhz=freq,
+            started_at=time.monotonic(),
         )
         if _looks_like_signal(frames):
             return last
@@ -159,11 +160,15 @@ def capture(radio, cfg, seconds: float, step_us: Optional[int] = None,
     `on_start` is called as soon as the rxraw command has been written, which is
     the only honest moment to tell the operator "hold the fob now".
     """
-    step = int(step_us if step_us is not None else cfg.rxraw_step_us)
+    step = int(step_us if step_us is not None else cfg.step_for())
     freq = float(freq_mhz if freq_mhz is not None else cfg.freq_mhz)
     gap = int(min_gap_samples if min_gap_samples is not None
               else getattr(cfg, "min_gap_samples", 400))
     configure_rx(radio, freq, cfg.preset)
+    # Same buffer as recraw/addraw-playraw (see module docstring) - clear
+    # whatever is left over from the previous capture/transmission before
+    # starting a fresh window, or its tail can bleed into this one.
+    radio.cmd("flush", idle=0.15)
     started = [0.0]
 
     def _mark(_start: float) -> None:

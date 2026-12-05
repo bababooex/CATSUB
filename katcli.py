@@ -6,7 +6,7 @@ catsub is the hands.
 
 Two headless KAT commands are used:
   - `kat --decode <file>`                        -> what the signal is (protocol, serial, counter...)
-  - `kat --emit-next <file> -o <out> [--button b]` -> next rolling code as .sub - not implemented yet, requires mod of KAT directly
+  - `kat --emit-next <file> -o <out> [--button b]` -> next rolling code as .sub
 """
 
 from __future__ import annotations
@@ -89,13 +89,19 @@ def decode(kat_path: str, path: str) -> Tuple[List[Decode], Optional[str]]:
 
 
 def emit_next(kat_path: str, source: str, out_path: str,
-              button: Optional[str] = None) -> Tuple[bool, str]:
-    """`kat --emit-next <source> -o <out> [--button b]` -> (ok, message).
+              button: Optional[str] = None, count: int = 1) -> Tuple[bool, str]:
+    """`kat --emit-next <source> -o <out> [--button b] [--count n]` -> (ok, message).
 
-    `button`: command name (lock/unlock/trunk/panic) or a native code (3, 0x0A)."""
+    `button`: command name (lock/unlock/trunk/panic) or a native code (3, 0x0A).
+    `count`: how many presses ahead (1 = the next code). KAT chains `count`
+    codes, each one press further than the last, and writes each but the
+    first as "<out stem> (cnt i).<ext>" (see headless.rs's emit_out_path) -
+    the caller is expected to look for that name when count > 1."""
     args = ["--emit-next", source, "-o", out_path]
     if button:
         args += ["--button", button]
+    if count > 1:
+        args += ["--count", str(count)]
     try:
         proc = _run(kat_path, args)
     except FileNotFoundError:

@@ -521,7 +521,14 @@ def ask(title: str, text: str = "", default: str = "") -> Optional[str]:
     """Free-text input; returns None when cancelled."""
     mode = backend()
     if mode in ("whiptail", "dialog"):
-        args = ["--title", title, "--inputbox", text or title, "12", "78", default]
+        # whiptail/dialog's own arg scanner (not a GNU "--"-aware one) reads an
+        # init value starting with "-" as an unknown flag and the box fails to
+        # open - not just here, but on every later re-open of a field that was
+        # last saved negative (its new default is the same "-20"). A leading
+        # space dodges that (argv[i][0] != '-'); ask_int/ask_float already
+        # .strip() the typed-back answer, so the extra space never surfaces.
+        init = f" {default}" if default.startswith("-") else default
+        args = ["--title", title, "--inputbox", text or title, "12", "78", init]
         return _wt_out(args)
     if mode == "curses":
         result = _curses_input(title, text, default)
