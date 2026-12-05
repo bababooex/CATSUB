@@ -1,8 +1,13 @@
 # **CATSUB**
 
-Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://github.com/mcore1976/cc1101-tool), Arduino Nano build) and the **[KAT](https://github.com/KaraZajac/KAT)** tool, via Flipper `.sub` files. It changes neither KAT nor the firmware - everything goes through `.sub` files, which KAT can load (`:load`) or this tool can decode/replay directly. Runs on a PC and in Termux on a phone.
+Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://github.com/mcore1976/cc1101-tool), Arduino Nano build) and the **[KAT](https://github.com/KaraZajac/KAT)** tool, via Flipper `.sub` files. Made in was so it never changes neither KAT nor the firmware - everything goes through `.sub` files, which KAT/flipper can load (`:load`) or this tool can decode/replay directly. Runs on a PC and maybe even in Termux on a phone. Made to also allow subghz analysis with cheap (around 6–15 USD) hardware, but is not alternative to much more sensitive and configurable devices, like Hack-RF.
 
 <!-- TODO: a screenshot or two of the menu (capture, calibrate, decode) here -->
+
+---
+> [!WARNING]
+> Test this software on systems and vehicles you own or have explicit, written permission to test. Capturing, decoding, or transmitting keyfob and vehicle-access signals without authorization may be illegal in your jurisdiction (e.g. computer misuse, unauthorized access, or radio regulations). You are solely responsible for ensuring your use complies with all applicable laws. The authors and contributors assume no liability for misuse or damage arising from use of this software.
+---
 
 ## Requirements
 
@@ -49,17 +54,72 @@ Then run it with `bash run.sh` or `python cli.py`. No build step, plain Python.
 - Back - go back to menu
 
 ## How to use the tool?
-I highly recommend calibration first, if you plan to capture automotive protocols. Otherwise, you may never get successfull decode at all. For slower static protocols, like Princeton etc. is calibration not needed. This is done separately for ASK and FSK, with overhead made for each preset.
-Guide for calibration is in the tool gui directly.
 
-## Limitations (honestly)
+### 1. First run
 
-- **Resolution** = rxraw step + overhead. Coarse OOK fobs (pulses >= ~300 us) are fine. Fast FSK auto-fobs (half-bit ~13-65 us, e.g. Kia V3-V7, Ford V1, Honda) are borderline - you have to measure, and they may still not decode. Even once calibrated, their timing carries a real hardware error from the CC1101's FSK discriminator (its group delay is data-pattern dependent, unlike ASK's envelope detector) - slower FSK fobs (e.g. Kia V5) have enough margin in KAT's own decode tolerance to absorb it; faster ones may not, no matter how carefully you calibrate.
+Open **Settings** and set at least:
+- `Baud rate` to match your cc1101-tool build.
+- `Frequency` to the fobs frequency (usually 433.92 MHz).
+- `Preset` to the modulation your fob uses - ASK (`OOK650`/`OOK270`/`OOK101`) or FSK
+  (`FM476`/`FM238`/`FM12K`). Not sure which? Pick a guess, calibration (next step)
+  will tell you if it's off.
+- `KAT binary` if you want to Decode / emit-next (of course this is recommended :-))
+
+### 2. Calibrate timing
+
+I highly recommend calibration first, if you plan to capture automotive protocols.
+Otherwise, you may never get a successful decode at all. For slower static
+protocols, like Princeton etc., calibration is not needed. This is done
+separately for ASK and FSK, with overhead measured for each preset.
+
+Default configuration is 0 overhead and 50 us step for both ASK and FSK.
+
+Run **Calibrate timing**, press and hold the fob during the countdown + recording
+window, and it tells you whether the current step is too fine, too coarse, or
+fine as-is. When it asks for the known pulse length, enter the real TE of the
+signal you're calibrating against if you know it - a protocol's documented TE is
+not always the same as what a specific fob/preset actually transmits, and a
+wrong number can miscalibrate without looking wrong.
+
+My calibrated values are for example effective 64.44 us for FM476 and
+61.09 us for ASK, you can try these if your calibration fails.
+
+More detailed guide for calibration is in the tool GUI directly.
+
+Calibration is then fine for many fobs, that have similar timing, for FSK,
+this is often worse with unknown and fast speeds, thus needing recalibration again.
+
+### 3. Capture a signal
+
+**Capture (rxraw)** for most fobs, especially fast FSK ones. **Capture (recraw)**
+only for slower/ASK fobs where a single clean trigger is enough (see
+Limitations for why FSK + recraw is a bad combo). You get a countdown, then a
+window to press and hold the button; every frame found is listed, pick the one
+that looks like a clean repetition (the tool suggests one).
+
+### 4. Decode with KAT
+
+Right after saving, you're offered to decode with KAT - it tells you the
+protocol, serial, counter, button, etc. If KAT has a key/encoder for this
+remote, you can also build the **next** rolling code (`--emit-next`): pick a
+button (lock/unlock/trunk/panic) or keep the captured one, then send it right
+away, keep the file, or discard it.
+
+### 5. Replay
+
+**Replay .sub** picks any saved `.sub` (original capture or a generated
+next-code file) and sends it over the same CC1101 - frequency, preset and
+timing all come from the file itself, not from whatever is currently in
+Settings, so replaying an old capture is safe even after reconfiguring for a
+different fob.
+
+## Limitations and known bugs
+
+- **Resolution** = rxraw step + overhead. Coarse OOK fobs (pulses >= ~300 us) are fine. Fast FSK auto-fobs (half-bit ~13-65 us, e.g. Kia V3-V7, Ford V1, Honda) are borderline - you have to measure, and they may still not decode. Even once calibrated, their timing carries a real hardware error from the CC1101's FSK discriminator (its group delay is data-pattern dependent, unlike ASK's envelope detector) - slower FSK fobs (e.g. Kia V5) have enough margin in KAT's own decode tolerance to absorb it; faster ones may not, no matter how carefully you calibrate. This tool is not perfect, it is not replacement of some other supported devices by KAT.
 - **`recraw` is not recommended on fast FSK presets**, due to thermal noise and calibration. On ASK, GDO0 (the pin it triggers on) rests low without a carrier, so noise rarely trips it. On FSK, GDO0 is an FM discriminator's output with no quiet idle state - it can toggle on thermal noise alone, the same way FM radio hisses between stations - so recraw's trigger can fire before the fob is even pressed. `rxraw` tends to work better there.
-- **Recording length**: 8192 samples. At a fine step that is ~120 ms - enough for one frame, not for a long sequence.
+- **Recording length**: 8192 samples (arduino nano). At a fine step that is ~120 ms - enough for one frame, not for a long sequence.
 - **Frequency**: only CC1101 bands (300-348 / 387-464 / 779-928 MHz).
-- **Each `.sub` carries its own step, overhead, frequency and preset** (tagged alongside it), so replay uses what the file was captured with, not whatever is currently in Settings - with a warning instead of a silent guess when a file's own frequency/preset disagrees with Settings.
-- **Transmitting is real RF** - only use it against a car you own or are authorized to test, and only where you are allowed to.
+- **Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.
 
 ## Thanks
 
