@@ -82,7 +82,7 @@ not always the same as what a specific fob/preset actually transmits, and a
 wrong number can miscalibrate without looking wrong.
 
 My calibrated values are for example effective 64.44 us for FM476 and
-61.09 us for ASK, you can try these if your calibration fails.
+61.09 us for OOK270, you can try these if your calibration fails.
 
 More detailed guide for calibration is in the tool GUI directly.
 
