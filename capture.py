@@ -1,10 +1,12 @@
 """Capture pipeline: configure the CC1101, sample GDO0, cut the signal into frames.
 
-`recraw` is gone on purpose. One `rxraw <step_us>` window for a fixed number of
-seconds is all we need: the firmware streams one bit per sample and the frame
-boundaries are found afterwards by `parse.split_frames`. That makes a capture a
-plain time window (no trigger to miss), so a weak or late fob press can still be
-saved, re-inspected or retried instead of being thrown away.
+The main path is `rxraw <step_us>`: one time window for a fixed number of
+seconds, no trigger to miss. The firmware streams one bit per sample and the
+frame boundaries are found afterwards by `parse.split_frames`, so a weak or
+late fob press can still be saved, re-inspected or retried instead of being
+thrown away. `recraw` (a single triggered capture, `capture_recraw_with_retry`
+below) is kept as an alternative for when a time window is impractical (e.g.
+a capture long enough to wait out noise) - see cmd_capture_recraw in cli.py.
 
 Two things this module guarantees for the UI:
   - `configure_rx` applies `setmhz` **last**, because the modulation/deviation/

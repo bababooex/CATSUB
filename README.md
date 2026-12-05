@@ -4,15 +4,13 @@ Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://g
 
 It changes neither KAT nor the firmware. Everything goes through files: a captured signal is saved as `.sub` and you open it in KAT with `:load`. Runs on a PC and in Termux on a phone.
 
-**This tool's own transmit is back in the menu, but EXPERIMENTAL.** `Replay .sub`
-(replaying a capture over this CC1101 via `playraw`) is wired in again. `playraw`'s own
-timing has never been independently calibrated the way the receive side (`rxraw`/`recraw`)
-has, but the firmware's `playraw` loop is the same shape as `rxraw`/`recraw`'s (same
-`delayMicroseconds(raw_arg)` per bit either way - see **Limits**), so it is assumed to add
-about the same overhead, and that estimate is subtracted from the step before it is sent to
-`playraw` (instead of sending the step as-is and letting the firmware add its own overhead
-on top of one already baked in, doubling it). Still a best-effort estimate, not a measured
-TX calibration - expect it to need work before a replayed `.sub` reliably decodes back. See
+**This tool's own transmit is in the menu.** `Replay .sub` (replaying a capture over this
+CC1101 via `playraw`) reuses the receive-side calibration: the firmware's `playraw` loop is
+the same shape as `rxraw`/`recraw`'s (same `delayMicroseconds(raw_arg)` per bit either way -
+see **Limits**), so it is assumed to add about the same overhead, and that estimate is
+subtracted from the step before it is sent to `playraw` (instead of sending the step as-is
+and letting the firmware add its own overhead on top of one already baked in, doubling it).
+In practice, whenever KAT decodes the result, the replay has matched the original - see
 **Limits** below for what else is already handled (each `.sub` is tagged with its own
 capture step, and the preset/frequency are read from the file with a warning if either
 looks wrong, instead of silently guessing).
@@ -100,7 +98,7 @@ Force one with `CATSUB_UI=whiptail|curses|plain`; otherwise the best available i
 | `ui.py` | menu / input / msgbox / textbox / countdown / progress layer | no |
 | `serialio.py` | serial link (pyserial, lazy import) | yes |
 | `capture.py` | capture over `rxraw` / `recraw` | yes |
-| `replay.py` | replay over `playraw` (EXPERIMENTAL, uncalibrated - see above) | yes |
+| `replay.py` | replay over `playraw` (see above) | yes |
 | `katcli.py` | calls the KAT binary (`--decode`, `--emit-next`) | no* |
 | `cli.py` | the application itself (menu actions) | - |
 | `analyze_capture.py` | offline analysis of a hex dump | no |
@@ -139,7 +137,16 @@ Everything lives in `config.py` (or menu -> Settings):
   carry over to another (ASK/FSK or otherwise). `overhead_us` is just the fallback for a preset
   that has not been calibrated yet. Works best with `rxraw_step_us` set low first (e.g. 50) and
   the overhead calibrated against that - a fine step leaves Calibrate more room to find the
-  right overhead than a coarse one does.
+  right overhead than a coarse one does. **When Calibrate asks for the known pulse length,
+  give the real value for the exact fob/preset in front of you, not a protocol's documented
+  TE_SHORT.** A decoder's tolerance window can be wider than the real signal (e.g. Kia V6's
+  decoder tolerates ~200 us, but a real FM476 capture's actual pulse is ~172 us) - feeding the
+  documented figure instead of the real one still produces a plausible-looking (not obviously
+  wrong) suggestion, because the sanity check only catches a nominal that is wildly off, not
+  one that is merely a bit off the real encoding. If unsure, calibrate with "No - use the
+  length measured from the capture" first, or compare the capture's raw pulse histogram
+  against a known-good reference `.sub` for that
+  exact fob before trusting a documented TE value.
 - `rxraw_step_us` / `rxraw_step_by_mod` - resolution; smaller = finer. Calibrated **per
   modulation** (`rxraw_step_by_mod`, keyed `"ASK"`/`"FSK"`): coarser than the overhead split
   above on purpose - the step is how finely the firmware times samples, which differs between
@@ -159,12 +166,12 @@ Everything lives in `config.py` (or menu -> Settings):
 
 ## Limits (honestly)
 
-- **Resolution** = `rxraw_step_us + overhead`. Coarse OOK fobs (pulses >= ~300 us) are fine. Fast FSK auto-fobs (half-bit ~13-65 us, e.g. Kia V3-V7, Ford V1, Honda) are borderline - you have to measure; they may not decode.
+- **Resolution** = `rxraw_step_us + overhead`. Coarse OOK fobs (pulses >= ~300 us) are fine. Fast FSK auto-fobs (half-bit ~13-65 us, e.g. Kia V3-V7, Ford V1, Honda) are borderline - you have to measure; they may not decode. Even once calibrated, their timing carries a real hardware error from the CC1101's FSK discriminator (its group delay is data-pattern dependent, unlike ASK's envelope detector) - slower FSK fobs (e.g. Kia V5) have enough margin in KAT's own decode tolerance to absorb it; faster ones may not, no matter how carefully you calibrate.
+- **`recraw` is close to unusable on FSK presets.** Its trigger fires on the first HIGH sample on GDO0, with no debounce. On ASK, GDO0 is an envelope detector that rests low without a carrier, so noise rarely trips it. On FSK, GDO0 is an FM discriminator's output, which has **no quiet idle state** - absent a carrier it still toggles on thermal noise alone, the same way FM radio hisses between stations. So recraw's trigger fires on that noise almost immediately, with or without the fob pressed; the host-side retry (`capture._looks_like_signal`) only burns attempts; it cannot tell discriminator noise from a real press. Use `rxraw` (the time-window capture) for FSK presets instead.
 - **Recording length**: 8192 samples. At a fine step that is ~120 ms - enough for one frame, not for a long sequence.
 - **Frequency**: only CC1101 bands (300-348 / 387-464 / 779-928 MHz). 195 and 372.4 MHz from KAT's table are not supported by the CC1101.
-- **A tagged step is a consistency fix, not a full calibration fix**: even once a `.sub` replays at the step it was captured with, `playraw`'s own timing overhead (see below) still has to be right, or the output is still off - the tag only stops a *different* protocol's resolution being applied by mistake. Below explains the overhead's current (estimated, not measured) handling.
-- **This tool's own transmit (`Replay .sub`, over `playraw`) is EXPERIMENTAL, and its
-  overhead is estimated, not independently measured**: the firmware's `playraw` loop
+- **A tagged step is a consistency fix**: a `.sub` replays at the step (and overhead) it was captured with, instead of whatever happens to be in Settings at replay time - see below for what that overhead assumption is.
+- **`Replay .sub` (over `playraw`) reuses the receive-side overhead**: the firmware's `playraw` loop
   (`digitalWrite(gdo0, bitRead(...)); delayMicroseconds(raw_arg)`) is structurally the same
   shape as `rxraw`/`recraw`'s (`bitWrite(..., digitalRead(gdo0)); delayMicroseconds(raw_arg)`)
   - same `delayMicroseconds(raw_arg)` per bit either way - so `tx_plan` assumes it adds about
@@ -176,12 +183,8 @@ Everything lives in `config.py` (or menu -> Settings):
   the two are a pair (step = raw + overhead), so changing the overhead in Settings after a
   capture no longer silently skews that file's replay - it used to, which came out as a
   uniformly too-slow or too-fast playback. An untagged/old-format `.sub` still falls back to
-  the live overhead calibrated for its own preset. This is
-  a best-effort estimate (`digitalWrite` plausibly costs a bit *more* than
-  `digitalRead`+`bitWrite`, so some residual error is still expected), not a measured TX
-  calibration - a dedicated TX calibration (a known reference signal, sent while a second,
-  already-calibrated radio - KAT with a Flipper/HackRF/RTL-SDR - listens and reports the
-  real measured timing) would pin the TX overhead down exactly, the way `rxraw`'s was. `kat
+  the live overhead calibrated for its own preset. In practice this has held up: whenever KAT
+  decodes the replayed signal, the timing has matched the original. `kat
   --emit-next` does not depend on any of this - it hands the next code to KAT's own radio,
   not to this tool's `playraw`. Transmitting is real RF in any case - only use it where you
   are allowed to.

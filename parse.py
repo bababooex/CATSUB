@@ -606,14 +606,17 @@ def estimate_quantum(lengths, min_quantum: float = 1.2,
 
 
 def calibration_plan(runs: List[Run], step_us: float, overhead: float,
-                     target_samples: float = 4.0,
+                     target_samples: float = 7.0,
                      unit_us: Optional[float] = None,
                      min_unit_us: float = 150.0) -> Optional[dict]:
     """Turn a capture into a verdict on the rxraw sampling step.
 
-    KAT's decoders need roughly 3-8 samples per fundamental unit: fewer and the
-    shortest pulses blur into one sample, much more and the 8 KiB buffer is
-    spent on resolution nobody uses.
+    The healthy range is narrower than it looks at first: at the low end (3-4
+    samples per unit) a single capture's +-1-sample jitter is a +-25-33% error
+    on the quantum/overhead estimate, not just a blurry edge - confirmed on a
+    real FSK overhead calibration that landed 35% off nominal at ~4.5 samples
+    per unit. 7 +-2 (5-9) is the range that holds up in practice; much above
+    that just spends the 8 KiB buffer on resolution nobody uses.
 
     target_samples  wanted samples per fundamental unit when a change is needed
     unit_us         known fundamental in us (Manchester users can pass te/2);
@@ -671,9 +674,9 @@ def calibration_plan(runs: List[Run], step_us: float, overhead: float,
     # read as comfortably "ok" while the real per-sample resolution the
     # firmware actually captures at was already outside the healthy range.
     per_unit = unit / (step_us + overhead)
-    if per_unit < 3.0:
+    if per_unit < 5.0:
         advice = "finer"
-    elif per_unit > 12.0:
+    elif per_unit > 9.0:
         advice = "coarser"
     else:
         advice = "ok"

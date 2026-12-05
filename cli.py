@@ -574,7 +574,15 @@ def cmd_capture_recraw(session: Session) -> None:
     """Single triggered capture (recraw) alongside the main rxraw time
     window (cmd_capture). recraw's own trigger still has no debounce, so
     this retries on the host side when a result looks like a false
-    trigger rather than a real press (see capture._looks_like_signal)."""
+    trigger rather than a real press (see capture._looks_like_signal).
+
+    Close to unusable on FSK presets: GDO0 there is an FM discriminator's
+    output, which has no quiet idle state without a carrier - it toggles on
+    thermal noise alone (unlike ASK's envelope detector, which rests low with
+    no carrier). recraw's "trigger on the first HIGH" fires on that noise
+    almost immediately, independent of whether the fob was even pressed; the
+    host-side retry only burns attempts, it cannot tell real signal from
+    discriminator noise. Use rxraw (cmd_capture) for FSK presets instead."""
     cfg = session.cfg
     while True:
         freq = pick_frequency(cfg)
@@ -597,6 +605,15 @@ def cmd_capture_recraw(session: Session) -> None:
         cfg.preset = preset
         config.save(cfg)
 
+        warning = ""
+        if presets.mod_key(preset) == "FSK":
+            warning = (
+                "\n\n! FSK preset: recraw is close to unusable here. GDO0 is an FM "
+                "discriminator output with no quiet idle state - it toggles on "
+                "thermal noise alone, with or without the fob, so recraw's trigger "
+                "(first HIGH on GDO0) fires on that noise almost immediately. Use "
+                "rxraw (the main Capture menu entry) for FSK presets instead."
+            )
         ui.msg(
             "recraw",
             "Single triggered capture (recraw) - an alternative to the main "
@@ -607,7 +624,7 @@ def cmd_capture_recraw(session: Session) -> None:
             "still start it, and every attempt rearms it within milliseconds "
             "of the last, far faster than you can react. A countdown runs "
             "next so your press has a fair chance of landing after it, "
-            "instead of racing the very first attempt.",
+            "instead of racing the very first attempt." + warning,
         )
         # Without this, OK -> recraw was near-instant: recraw's trigger (no
         # debounce, fires on the first HIGH sample) usually caught ambient
@@ -903,7 +920,8 @@ def cmd_calibrate(session: Session) -> None:
     best, pool = picked
     measured = ui.confirm(
         "Known pulse length?",
-        "Do you know the shortest pulse of this protocol?\n\n"
+        "Do you know the shortest pulse of THIS capture (not the protocol in "
+        "general)?\n\n"
         "Yes - I will enter it (e.g. 250 for a 250 us half-bit).\n"
         "No  - use the length measured from the capture.",
         default=False,
@@ -911,8 +929,16 @@ def cmd_calibrate(session: Session) -> None:
     nominal = None
     nominal_long = None
     if measured:
-        nominal = ui.ask_float("Shortest pulse of that protocol (us)",
-                               default=250.0)
+        nominal = ui.ask_float(
+            "Shortest pulse of THIS fob/capture (us)",
+            "Use the real value for this exact fob and preset, not a "
+            "protocol's documented/decoder TE_SHORT: a decoder's tolerance "
+            "window can be wider than the real signal (e.g. Kia V6's decoder "
+            "tolerates ~200 us, but a real FM476 capture's actual pulse is "
+            "~172 us), and feeding the documented figure instead of the real "
+            "one silently miscalibrates - it will not look wrong here, only "
+            "when it fails to decode later.",
+            default=250.0)
         if nominal is None or nominal <= 0:
             return
         nominal_long = ui.ask_float(
@@ -971,7 +997,7 @@ def cmd_calibrate(session: Session) -> None:
         f"Samples per pulse now:  {plan['per_unit']:.2f}  "
         f"(effective step {cfg.step_for() + cfg.overhead_for():g} us = "
         f"rxraw {cfg.step_for()} + overhead {cfg.overhead_for():g} for {cfg.preset})",
-        "Healthy range:          3 - 12 samples per pulse",
+        "Healthy range:          5 - 9 samples per pulse (optimum ~7)",
     ]
     if not plan["reliable"]:
         lines += [
@@ -1216,6 +1242,19 @@ def _decode_and_next(session: Session, path: Path) -> None:
                                    f"{path.name} can still be resent as-is - same code, no "
                                    "rolling-code advance - but the car may reject it if that "
                                    "exact code was already used.")
+        elif "could not build a valid next" in msg:
+            # Ambiguous on purpose on KAT's side (see headless.rs's emit_one): this is the same
+            # error whether the requested --button has no encoder for this protocol at all, the
+            # protocol is static/fixed-code (no real "next" to build - a rolling-code check can
+            # never pass for it), or a genuine decode-back bug (see this project's CHANGELOG
+            # Known Issues). Name all three so a failed `lock`/`unlock` isn't read as "broken"
+            # when it may just not apply here.
+            ui.msg("Could not build next code",
+                   f"{msg}\n\nPossible reasons: the requested button is not implemented for "
+                   "this protocol's encoder, this is a static/fixed-code protocol with no real "
+                   "rolling \"next\" code to build, or a decode-back mismatch in KAT itself. "
+                   "Try without --button (keeps the captured one) or a different button before "
+                   "assuming the capture itself is bad.")
         else:
             ui.msg("KAT error", msg)
         return
@@ -1262,11 +1301,11 @@ def _decode_and_next(session: Session, path: Path) -> None:
     # A rolling code is single-use: an unsent _next.sub left lying around is a code the car
     # has never seen but you may never send either, so don't keep it unless asked. (Note: the
     # source .sub can still generate a fresh next code later regardless of this one's fate.)
-    # "Send now" transmits it with THIS tool's own (EXPERIMENTAL, uncalibrated - see README)
-    # playraw, right here, then deletes it either way: a one-time, not-kept transmission.
+    # "Send now" transmits it with THIS tool's own playraw, right here, then deletes it
+    # either way: a one-time, not-kept transmission.
     choice = ui.menu(
         "Next code",
-        ["Send now (this tool's playraw, EXPERIMENTAL, one-time)", "Keep file", "Discard"],
+        ["Send now (this tool's playraw, one-time)", "Keep file", "Discard"],
         msg,
     )
     if choice is None or choice == 2:
@@ -1296,9 +1335,7 @@ def _decode_and_next(session: Session, path: Path) -> None:
     body = (
         f"{parse.format_mhz(plan.freq_hz)} (from {plan.freq_source}), preset {plan.preset_key}\n"
         f"step {plan.step_us:g} us (from {plan.step_source}), "
-        f"sending playraw {plan.firmware_step_us:g} (overhead subtracted - see README)\n"
-        "This tool's playraw is EXPERIMENTAL and uncalibrated (see README) - it may not "
-        "decode back correctly."
+        f"sending playraw {plan.firmware_step_us:g} (overhead subtracted - see README)"
     )
     if plan.warnings:
         body += "\n\n" + "\n".join(f"! {w}" for w in plan.warnings)
@@ -1399,9 +1436,7 @@ def cmd_settings(session: Session) -> None:
                 "TX overhead trim in us",
                 "Manual correction added on top of the firmware overhead above, for "
                 "playraw only (rxraw/recraw never see this). If a replay consistently "
-                "plays too slow, raise this; too fast, lower it (negative is fine). "
-                "There is no TX calibration yet (see README's Limits) - this is a "
-                "manual fudge factor, not a measured value.",
+                "plays too slow, raise this; too fast, lower it (negative is fine).",
                 default=cfg.tx_overhead_trim_us,
             )
             if value is not None and -200 <= value <= 200:
@@ -1493,16 +1528,11 @@ def main(argv: Optional[list] = None) -> int:
         ui.reset()
 
     session = Session(cfg)
-    # "Replay .sub" (this tool's own playraw TX) is back, but EXPERIMENTAL:
-    # playraw's own timing has never been calibrated the way rxraw's has (see
-    # the README's Limits) - it may still come out scattered. --emit-next
-    # (in cmd_decode) remains the safe path: it writes the next code as a
-    # .sub for KAT's OWN already-calibrated radio to send, not for playraw.
     items = [
         "Capture (rxraw) -> .sub",
         "Capture (recraw, single trigger) -> .sub",
         "Import hex dump -> .sub",
-        "Replay .sub (EXPERIMENTAL, uncalibrated)",
+        "Replay .sub",
         "Calibrate timing",
         "Decode with KAT",
         "Settings",

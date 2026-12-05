@@ -31,6 +31,7 @@ import os
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -595,12 +596,25 @@ def confirm(title: str, text: str = "", default: bool = True) -> bool:
     return raw in ("y", "yes", "a", "ano")
 
 
+def _wrapped_line_count(text: str, width: int) -> int:
+    """How many terminal rows `text` needs once whiptail wraps it to `width`
+    columns. Counting only literal "\\n"s (len(text.splitlines())) undercounts
+    a long unwrapped paragraph - whiptail then draws a msgbox too short for
+    its own wrapped text and silently truncates the bottom instead of
+    scrolling."""
+    total = 0
+    for line in text.splitlines() or [""]:
+        total += len(textwrap.wrap(line, width)) or 1
+    return total
+
+
 def msg(title: str, text: str = "") -> None:
     """Blocking information box."""
     mode = backend()
     if mode in ("whiptail", "dialog"):
-        # Height follows the text: 20 rows cut off the 17-frame catalogue.
-        rows = min(40, max(8, len(text.splitlines()) + 6))
+        # 78-wide box, ~74 usable columns inside the border/padding - see
+        # _wrapped_line_count for why this counts wrapped rows, not lines.
+        rows = min(40, max(8, _wrapped_line_count(text or title, 74) + 6))
         _wt(["--title", title, "--msgbox", text or title, str(rows), "78"])
         return
     if mode == "curses":
