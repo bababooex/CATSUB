@@ -2,13 +2,16 @@
 
 Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://github.com/mcore1976/cc1101-tool), Arduino Nano build) and the **[KAT](https://github.com/KaraZajac/KAT)** tool, via Flipper `.sub` files. Made in was so it never changes neither KAT nor the firmware - everything goes through `.sub` files, which KAT/flipper can load (`:load`) or this tool can decode/replay directly. Runs on a PC and maybe even in Termux on a phone. Made to also allow subghz analysis with cheap (around 6–15 USD) hardware, but is not alternative to much more sensitive and configurable devices, like Hack-RF.
 
-<!-- TODO: a screenshot or two of the menu (capture, calibrate, decode) here -->
-
 ---
 > [!WARNING]
 > Test this software on systems and vehicles you own or have explicit, written permission to test. Capturing, decoding, or transmitting keyfob and vehicle-access signals without authorization may be illegal in your jurisdiction (e.g. computer misuse, unauthorized access, or radio regulations). You are solely responsible for ensuring your use complies with all applicable laws. The authors and contributors assume no liability for misuse or damage arising from use of this software.
 ---
 
+## Images
+|     |     |
+|:---:|:---:|
+| ![capture](images/hondav1) | ![decode](images/kiav0) |
+| Decoded two Honda V1 frames | Option to emulate next code for Kia V0 |
 ## Requirements
 
 **Hardware:** an Arduino Nano (or compatible) flashed with [cc1101-tool](https://github.com/mcore1976/cc1101-tool), wired to a CC1101 module per that firmware's pinout, connected over USB.
