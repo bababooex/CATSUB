@@ -6,7 +6,7 @@
   "rxraw_step_us": 50,
   "rxraw_step_by_mod": {
     "ASK": 50,
-    "FSK": 35
+    "FSK": 50
   },
   "overhead_us": 0.0,
   "overhead_by_preset": {
@@ -22,6 +22,6 @@
   "min_gap_samples": 300,
   "press_lead_s": 2.0,
   "ui": "auto",
-  "kat_path": "/mnt/c/Users/HP/Documents/GitHub/KAT-emit-poc/target/release/kat",
+  "kat_path": "",
   "work_dir": "captures"
 }
