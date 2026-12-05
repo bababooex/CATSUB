@@ -8,7 +8,7 @@ Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://g
 ---
 
 ## Images
-
+Although visuals look pretty old school, it seems better than working in command line directly and it is enough for this purpose.
 |     |     |
 |:---:|:---:|
 | ![capture](images/hondav1.png) | ![decode](images/kiav0.png) |
