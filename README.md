@@ -11,7 +11,7 @@ Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://g
 
 |     |     |
 |:---:|:---:|
-| ![capture](images/hondav1) | ![decode](images/kiav0) |
+| ![capture](images/hondav1.png) | ![decode](images/kiav0.png) |
 | Decoded two Honda V1 frames | Option to emulate next code for Kia V0 |
 
 ## Requirements
