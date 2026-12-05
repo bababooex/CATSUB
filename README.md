@@ -8,10 +8,12 @@ Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://g
 ---
 
 ## Images
+
 |     |     |
 |:---:|:---:|
 | ![capture](images/hondav1) | ![decode](images/kiav0) |
 | Decoded two Honda V1 frames | Option to emulate next code for Kia V0 |
+
 ## Requirements
 
 **Hardware:** an Arduino Nano (or compatible) flashed with [cc1101-tool](https://github.com/mcore1976/cc1101-tool), wired to a CC1101 module per that firmware's pinout, connected over USB.
