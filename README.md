@@ -13,6 +13,8 @@ Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://g
 |:---:|:---:|
 | ![capture](images/hondav1.png) | ![decode](images/kiav0.png) |
 | Decoded two Honda V1 frames | Option to emulate next code for Kia V0 |
+| ![capture](images/menu.png) | ![decode](images/frequency.png) |
+| Main program menu along with config info above | Selection of most used subghz frequencies |
 
 ## Requirements
 
