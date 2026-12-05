@@ -514,7 +514,7 @@ def cmd_capture(session: Session) -> None:
         preset = pick_preset(cfg)
         if preset is None:
             return
-        seconds = ui.ask_float("Capture window in seconds", default=6.0)
+        seconds = ui.ask_float("Capture window in seconds", default=4.0)
         if seconds is None or seconds <= 0:
             return
         step = ui.ask_int(
@@ -576,13 +576,13 @@ def cmd_capture_recraw(session: Session) -> None:
     this retries on the host side when a result looks like a false
     trigger rather than a real press (see capture._looks_like_signal).
 
-    Close to unusable on FSK presets: GDO0 there is an FM discriminator's
+    Not recommended for fast FSK presets: GDO0 there is an FM discriminator's
     output, which has no quiet idle state without a carrier - it toggles on
     thermal noise alone (unlike ASK's envelope detector, which rests low with
-    no carrier). recraw's "trigger on the first HIGH" fires on that noise
-    almost immediately, independent of whether the fob was even pressed; the
-    host-side retry only burns attempts, it cannot tell real signal from
-    discriminator noise. Use rxraw (cmd_capture) for FSK presets instead."""
+    no carrier). recraw's "trigger on the first HIGH" can fire on that noise
+    before the fob is even pressed, and the host-side retry cannot always
+    tell real signal from discriminator noise. rxraw (cmd_capture) tends to
+    work better there."""
     cfg = session.cfg
     while True:
         freq = pick_frequency(cfg)
@@ -608,11 +608,12 @@ def cmd_capture_recraw(session: Session) -> None:
         warning = ""
         if presets.mod_key(preset) == "FSK":
             warning = (
-                "\n\n! FSK preset: recraw is close to unusable here. GDO0 is an FM "
-                "discriminator output with no quiet idle state - it toggles on "
-                "thermal noise alone, with or without the fob, so recraw's trigger "
-                "(first HIGH on GDO0) fires on that noise almost immediately. Use "
-                "rxraw (the main Capture menu entry) for FSK presets instead."
+                "\n\n! FSK preset: recraw is not recommended here, due to thermal "
+                "noise and calibration - GDO0 is an FM discriminator output with "
+                "no quiet idle state, so it can toggle on noise alone with or "
+                "without the fob, and recraw's trigger (first HIGH on GDO0) can "
+                "fire on that. rxraw (the main Capture menu entry) tends to work "
+                "better for FSK presets."
             )
         ui.msg(
             "recraw",
@@ -768,10 +769,13 @@ def cmd_replay(session: Session) -> None:
     use_file_freq = True
     override_mhz: Optional[float] = None
     if abs(file_mhz - cfg_mhz) > 0.001 or not presets.in_cc1101_band(file_mhz):
+        # File frequency is the default/recommended choice: a .sub is normally replayed as
+        # captured, and Settings' frequency is whatever happens to be selected for the NEXT
+        # capture, not necessarily what this particular file needs.
         choice = ui.menu(
             "Transmit frequency",
-            [f"Use {cfg_mhz:g} MHz (settings)",
-             f"Use {file_mhz:g} MHz (from the .sub file)",
+            [f"Use {file_mhz:g} MHz (from the .sub file)",
+             f"Use {cfg_mhz:g} MHz (settings)",
              "Other frequency..."],
             f"The .sub file says {file_mhz:g} MHz.\n"
             f"The settings say {cfg_mhz:g} MHz.\n\n"
@@ -781,7 +785,7 @@ def cmd_replay(session: Session) -> None:
         )
         if choice is None:
             return
-        if choice == 0:
+        if choice == 1:
             use_file_freq = False          # use the frequency from settings
         elif choice == 2:
             value = ui.ask_float("Transmit frequency in MHz", default=cfg_mhz)
