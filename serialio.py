@@ -73,9 +73,34 @@ class Radio:
             self._ser = serial.Serial(self.port, self.baud, timeout=0.05)
         except Exception as exc:  # serial.SerialException and friends
             raise RadioError(f"Cannot open {self.port}: {exc}") from exc
-        # Drop whatever the Arduino printed while booting.
-        self._drain(0.25)
+        # Opening the port resets the Arduino (DTR), which re-runs cc1101-tool's
+        # setup() - including cc1101initialize(), with no delay() of its own to
+        # wait out. A fixed drain here can end before that finishes, letting the
+        # first real command race the chip's own init (the old "first capture of
+        # a session sometimes lands on ~11 samples" bug). Wait for the sketch's
+        # own one-time banner ("cc1101 initialized. Connection OK", or the wiring-
+        # error variant) instead of guessing a delay.
+        if not self._wait_for_boot_banner(5.0):
+            self._drain(0.25)  # older/modified firmware without that banner
         return self
+
+    def _wait_for_boot_banner(self, timeout: float) -> bool:
+        """True once "connection ok"/"connection error" (cc1101-tool's post-init
+        banner, see open()) has been seen, False on timeout (caller falls back
+        to a fixed drain)."""
+        ser = self._port()
+        deadline = time.monotonic() + timeout
+        buf = b""
+        while time.monotonic() < deadline:
+            pending = self._pending(ser)
+            if pending:
+                buf += ser.read(pending)
+                low = buf.lower()
+                if b"connection ok" in low or b"connection error" in low:
+                    return True
+            else:
+                time.sleep(_POLL_S)
+        return False
 
     def close(self) -> None:
         if self._ser is not None:

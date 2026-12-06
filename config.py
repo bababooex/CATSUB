@@ -97,12 +97,13 @@ class Config:
     # Countdown shown before rxraw starts, so the fob is already keyed.
     press_lead_s: float = 3.0
     # A pause here (recraw_min_runs guard, recraw_settle_s) was tried and
-    # removed while chasing the first-recraw-of-a-session "only ~11 samples"
-    # bug - it turned out to be a leftover tail in the firmware's shared
-    # recording buffer from whatever ran before it (see capture_recraw_with_
-    # retry's and transmit()'s "flush" calls, added later and confirmed to
-    # fix it), not a reaction-time race, so neither a guard nor a delay could
-    # have addressed it.
+    # removed while chasing the first-capture-of-a-session "only ~11 samples"
+    # bug - it was never a reaction-time race, so a guard/delay here couldn't
+    # have fixed it. The "flush" calls added at the time (capture_recraw_with_
+    # retry, transmit()) only zero the firmware's RAM buffer, which rxraw/
+    # recraw overwrite in full anyway - the real cause was the Arduino's own
+    # DTR-reset reboot racing the first command sent after opening the serial
+    # port (see Radio.open()/_wait_for_boot_banner in serialio.py).
     # UI backend: auto | whiptail | curses | plain (see ui.py).
     ui: str = "auto"
     kat_path: str = "kat"
