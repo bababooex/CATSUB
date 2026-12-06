@@ -67,6 +67,16 @@ def _which(names: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _which_name(names: Sequence[str]) -> Optional[str]:
+    """Like `_which`, but returns the matching name itself (e.g. "dialog"),
+    not its path - whiptail and dialog take the same arguments, but the
+    binary actually has to be invoked under its own name."""
+    for name in names:
+        if shutil.which(name):
+            return name
+    return None
+
+
 def _curses_ok() -> bool:
     if _curses_broken:
         return False
@@ -94,8 +104,12 @@ def backend(name: Optional[str] = None) -> str:
     if wanted == "plain":
         return "plain"
     if _backend is None:
-        if _which(WHIPTAIL):
-            _backend = "whiptail"
+        found = _which_name(WHIPTAIL)
+        if found:
+            # Must be the actual installed name: on Termux, `dialog` is
+            # commonly available where `whiptail` is not (see _wt_run, which
+            # looks the binary up again by this exact name).
+            _backend = found
         elif _curses_ok():
             _backend = "curses"
         else:
