@@ -129,7 +129,7 @@ different fob.
 - **Frequency**: only CC1101 bands (300-348 / 387-464 / 779-928 MHz).
 - **Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.
 
-# TO DO
+## TO DO
 - Fix some ui issues and make it more understandable in some parts, fix the capturing bug
 - Test on android with otg cable to make this device as small as possible!
 
