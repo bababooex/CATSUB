@@ -127,7 +127,7 @@ different fob.
 - **Static operation**: it doesn´t run like Hack-RF or RTL-SDR, you need to handle guiding through menu, calibration and exact receiving time yourself
 - **Recording length**: 8192 samples (arduino nano). At a fine step that is ~120 ms - enough for one frame, not for a long sequence.
 - **Frequency**: only CC1101 bands (300-348 / 387-464 / 779-928 MHz).
-- **Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.
+- ~~**Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.~~ this is hopefully fixed
 
 ## TO DO
 - Fix some ui issues and make it more understandable in some parts, fix the capturing bug
