@@ -130,7 +130,7 @@ different fob.
 - ~~**Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.~~ this is hopefully fixed
 
 ## TO DO
-- Fix some ui issues and make it more understandable in some parts, fix the capturing bug
+- Fix some ui issues and make it more understandable in some parts
 - Test on android with otg cable to make this device as small as possible!
 
 ## Thanks
