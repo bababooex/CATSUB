@@ -284,6 +284,10 @@ CHIPS = {"ch340": ch340_init, "cp210x": cp210x_init}
 
 def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int) -> None:
     master_fd, slave_fd = pty.openpty()
+    # termux-usb -e runs this under the Termux:API app's own UID, not
+    # Termux's - a pty slave is owner-only by default, so catsub2 (running
+    # as plain Termux) gets EACCES opening it unless it is world-accessible.
+    os.fchmod(slave_fd, 0o666)
     slave_path = os.ttyname(slave_fd)
     log(f"pty: {slave_path}")
     log("Set this as catsub2's Settings -> port, then start it in another "
