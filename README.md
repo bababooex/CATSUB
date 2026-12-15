@@ -1,6 +1,6 @@
 # **CATSUB**
 
-Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://github.com/mcore1976/cc1101-tool), Arduino Nano build) and the **[KAT](https://github.com/KaraZajac/KAT)** tool, via Flipper `.sub` files. Built to never changes neither KAT nor the firmware - everything goes through `.sub` files, which KAT/flipper can load (`:load`) or this tool can decode/replay directly. Runs on a PC and in Termux on a phone, making it very small RF analysis tool!. I made it mainly to allow subghz analysis with cheap (around 6–15 USD) hardware, but is not alternative to much more sensitive and configurable devices, like Hack-RF.
+Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://github.com/mcore1976/cc1101-tool), Arduino Nano build) and the **[KAT](https://github.com/KaraZajac/KAT)** tool, via Flipper `.sub` files. Built to never change either KAT or the firmware - everything goes through `.sub` files, which KAT/flipper can load (`:load`) or this tool can decode/replay directly. Runs on a PC and in Termux on a phone, making it very small RF analysis tool!. I made it mainly to allow subghz analysis with cheap (around 6–15 USD) hardware, but is not alternative to much more sensitive and configurable devices, like Hack-RF.
 
 ---
 > [!WARNING]
@@ -37,7 +37,7 @@ Then run it with `bash run.sh` or `python cli.py`. No build step, plain Python.
 Termux (no root) cannot open `/dev/ttyUSB0` or the raw USB device directly - only
 [`termux-usb`](https://wiki.termux.com/wiki/Termux:API) (part of `termux-api`) can,
 via Android's own USB permission dialog. `termux_usb_bridge.py` (in this repo) bridges
-a CH340 or CP210x USB-UART chip into a TCP socket on localhost using that, so c
+a CH340 or CP210x USB-UART chip into a TCP socket on localhost using that, so CATSUB
 can talk to it like any other serial port, no root needed.
 
 ### 1. Install prerequisites
