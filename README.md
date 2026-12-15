@@ -1,6 +1,6 @@
 # **CATSUB**
 
-Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://github.com/mcore1976/cc1101-tool), Arduino Nano build) and the **[KAT](https://github.com/KaraZajac/KAT)** tool, via Flipper `.sub` files. Made in way, so it never changes neither KAT nor the firmware - everything goes through `.sub` files, which KAT/flipper can load (`:load`) or this tool can decode/replay directly. Runs on a PC and in Termux on a phone, making it very small RF analysis tool!. I made it mainly to allow subghz analysis with cheap (around 6–15 USD) hardware, but is not alternative to much more sensitive and configurable devices, like Hack-RF.
+Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://github.com/mcore1976/cc1101-tool), Arduino Nano build) and the **[KAT](https://github.com/KaraZajac/KAT)** tool, via Flipper `.sub` files. Built to never changes neither KAT nor the firmware - everything goes through `.sub` files, which KAT/flipper can load (`:load`) or this tool can decode/replay directly. Runs on a PC and in Termux on a phone, making it very small RF analysis tool!. I made it mainly to allow subghz analysis with cheap (around 6–15 USD) hardware, but is not alternative to much more sensitive and configurable devices, like Hack-RF.
 
 ---
 > [!WARNING]
