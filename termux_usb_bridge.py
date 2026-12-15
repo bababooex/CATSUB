@@ -42,6 +42,8 @@ import sys
 import threading
 import time
 
+LOG_PATH = "/data/data/com.termux/files/usr/tmp/termux_usb_bridge.log"
+
 LIBUSB_OPTION_NO_DEVICE_DISCOVERY = 2
 USB_DESC_TYPE_CONFIG = 0x02
 USB_DESC_TYPE_INTERFACE = 0x04
@@ -49,6 +51,23 @@ USB_DESC_TYPE_ENDPOINT = 0x05
 USB_ENDPOINT_DIR_IN = 0x80
 USB_ENDPOINT_TYPE_MASK = 0x03
 USB_ENDPOINT_TYPE_BULK = 0x02
+
+
+_log_fh = None
+
+
+def log(msg: str) -> None:
+    """Writes to both stdout and LOG_PATH. termux-usb -e's stdout forwarding to
+    the terminal has proven unreliable in practice (seen live only via stderr,
+    and only right as the process exits) - the log file is the thing to trust;
+    `tail -f` it from another Termux session while the bridge runs."""
+    global _log_fh
+    line = f"[bridge] {msg}"
+    print(line, flush=True)
+    if _log_fh is None:
+        _log_fh = open(LOG_PATH, "a", buffering=1)
+    _log_fh.write(line + "\n")
+    _log_fh.flush()
 
 
 def _load_libusb() -> ctypes.CDLL:
@@ -266,9 +285,9 @@ CHIPS = {"ch340": ch340_init, "cp210x": cp210x_init}
 def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int) -> None:
     master_fd, slave_fd = pty.openpty()
     slave_path = os.ttyname(slave_fd)
-    print(f"pty: {slave_path}", flush=True)
-    print("Set this as catsub2's Settings -> port, then start it in another "
-          "session. Ctrl-C here stops the bridge.", flush=True)
+    log(f"pty: {slave_path}")
+    log("Set this as catsub2's Settings -> port, then start it in another "
+        "session. Ctrl-C here stops the bridge.")
 
     stop = threading.Event()
 
@@ -277,7 +296,7 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int) -> None:
             try:
                 chunk = usb.bulk_in(handle, bulk_in, 256, timeout_ms=200)
             except RuntimeError as exc:
-                print(f"bulk_in error: {exc}", file=sys.stderr, flush=True)
+                log(f"bulk_in error: {exc}")
                 stop.set()
                 return
             if chunk:
@@ -300,7 +319,7 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int) -> None:
             try:
                 usb.bulk_out(handle, bulk_out, chunk)
             except RuntimeError as exc:
-                print(f"bulk_out error: {exc}", file=sys.stderr, flush=True)
+                log(f"bulk_out error: {exc}")
                 stop.set()
                 return
 
@@ -312,9 +331,16 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int) -> None:
         while not stop.is_set():
             time.sleep(0.2)
     except KeyboardInterrupt:
-        pass
+        log("Ctrl-C received, stopping...")
     finally:
         stop.set()
+        # Join before closing fds/releasing the USB interface in main()'s own
+        # finally - both threads poll `stop` at most every 200ms, so this is
+        # bounded. Skipping this was a real bug: closing the libusb handle
+        # while from_usb() was still mid-call raced it into a spurious
+        # LIBUSB_ERROR_NO_DEVICE (-4), which looked like a real failure.
+        reader.join(timeout=1.0)
+        writer.join(timeout=1.0)
         os.close(slave_fd)
         os.close(master_fd)
 
@@ -327,37 +353,35 @@ def main(argv=None) -> int:
     ap.add_argument("--fd", type=int, required=True,
                      help="appended by `termux-usb -e ... --fd` - do not pass by hand")
     args = ap.parse_args(argv)
-
-    def step(msg: str) -> None:
-        print(f"[bridge] {msg}", flush=True)
+    log(f"started, log file is {LOG_PATH}")
 
     try:
-        step("loading libusb and calling libusb_init()...")
+        log("loading libusb and calling libusb_init()...")
         usb = LibUsb()
-        step("libusb_init ok, wrapping fd %d..." % args.fd)
+        log("libusb_init ok, wrapping fd %d..." % args.fd)
         handle = usb.wrap(args.fd)
-        step("wrap_sys_device ok, claiming interface %d..." % args.interface)
+        log("wrap_sys_device ok, claiming interface %d..." % args.interface)
         try:
             _check(usb.lib.libusb_claim_interface(handle, args.interface), "claim_interface")
-            step("interface claimed, reading config descriptor for endpoints...")
+            log("interface claimed, reading config descriptor for endpoints...")
             bulk_in, bulk_out = find_bulk_endpoints(usb, handle, args.interface)
-            step(f"endpoints found: in=0x{bulk_in:02x} out=0x{bulk_out:02x}, "
-                 f"initializing {args.chip} at {args.baud} baud...")
+            log(f"endpoints found: in=0x{bulk_in:02x} out=0x{bulk_out:02x}, "
+                f"initializing {args.chip} at {args.baud} baud...")
             CHIPS[args.chip](usb, handle, args.baud)
-            step("chip initialized, starting pty bridge...")
+            log("chip initialized, starting pty bridge...")
             run_bridge(usb, handle, bulk_in, bulk_out)
         finally:
             usb.lib.libusb_release_interface(handle, args.interface)
             usb.lib.libusb_close(handle)
             usb.lib.libusb_exit(usb.ctx)
-    except BaseException as exc:  # noqa: BLE001 - deliberately broad, see below
-        # Printed to stdout on purpose, not left to the default stderr
-        # traceback: termux-usb's `-e` has not been confirmed to forward
-        # stderr the same way it forwards stdout.
+    except BaseException:
         import traceback
-        print("[bridge] FAILED:", flush=True)
-        traceback.print_exc(file=sys.stdout)
-        sys.stdout.flush()
+        log("FAILED:")
+        text = traceback.format_exc()
+        print(text, file=sys.stdout, flush=True)
+        if _log_fh is not None:
+            _log_fh.write(text)
+            _log_fh.flush()
         raise
     return 0
 
