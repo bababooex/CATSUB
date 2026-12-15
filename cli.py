@@ -21,7 +21,10 @@ What changed in v0.2 (the three things that made the tool feel broken):
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -1366,10 +1369,11 @@ def _decode_and_next(session: Session, path: Path) -> None:
         pass
 
 
-def _pick_port(current: str) -> Optional[str]:
-    """Menu for cfg.port: a plain device path, or host:port for the Termux
-    USB bridge (termux_usb_bridge.py), which has no /dev/ttyUSB0 to point at -
-    only a "socket://host:port" URL (see serialio.Radio.open)."""
+def _pick_port(current: str, cfg) -> Optional[str]:
+    """Menu for cfg.port: a plain device path, host:port for the Termux USB
+    bridge (termux_usb_bridge.py), which has no /dev/ttyUSB0 to point at -
+    only a "socket://host:port" URL (see serialio.Radio.open) - or auto-
+    detecting the USB device and starting that bridge for you."""
     is_socket = current.startswith("socket://")
     default_host, default_port = "127.0.0.1", "9001"
     if is_socket:
@@ -1377,20 +1381,115 @@ def _pick_port(current: str) -> Optional[str]:
         default_host = host or default_host
         default_port = port or default_port
     items = ["Device path (e.g. /dev/ttyUSB0)",
-             "TCP socket (Termux USB bridge)"]
+             "TCP socket (Termux USB bridge)",
+             "Auto-detect USB + start bridge (Termux)"]
     index = ui.menu("Serial port", items, f"Current: {current}",
                      default=1 if is_socket else 0)
     if index is None:
         return None
     if index == 0:
         return ui.ask("Serial port", default=("" if is_socket else current)) or None
-    host = ui.ask("Bridge host", default=default_host)
-    if not host:
+    if index == 1:
+        host = ui.ask("Bridge host", default=default_host)
+        if not host:
+            return None
+        port = ui.ask("Bridge port", default=default_port)
+        if not port:
+            return None
+        return f"socket://{host}:{port}"
+    return _termux_usb_autostart(cfg)
+
+
+_TERMUX_BRIDGE_LOG = Path("/data/data/com.termux/files/usr/tmp/termux_usb_bridge.log")
+
+
+def _termux_usb_autostart(cfg) -> Optional[str]:
+    """Runs `termux-usb -l`, lets the operator pick a device (if more than
+    one) and the chip, kills any already-running bridge (its port would
+    otherwise be taken, see termux_usb_bridge.py's own git history for that
+    exact failure), launches a fresh one through `termux-usb -e` in the
+    background, and waits for its log to report the socket URL."""
+    if not shutil.which("termux-usb"):
+        ui.msg("Not on Termux", "termux-usb was not found - this only works "
+               "inside Termux, with termux-api installed (pkg install "
+               "termux-api) and the Termux:API app.")
         return None
-    port = ui.ask("Bridge port", default=default_port)
-    if not port:
+    bridge_path = Path(__file__).resolve().parent / "termux_usb_bridge.py"
+    if not bridge_path.exists():
+        ui.msg("Bridge script missing", f"Expected {bridge_path}")
         return None
-    return f"socket://{host}:{port}"
+
+    try:
+        out = subprocess.run(["termux-usb", "-l"], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception as exc:
+        ui.msg("termux-usb -l failed", str(exc))
+        return None
+    try:
+        devices = json.loads(out)
+    except ValueError:
+        devices = [line.strip() for line in out.splitlines() if line.strip()]
+    if not devices:
+        ui.msg("No USB device found", "Check the OTG cable/adapter and that "
+               "the device is plugged in, then try again.")
+        return None
+    if len(devices) == 1:
+        device = devices[0]
+    else:
+        index = ui.menu("Pick a USB device", devices,
+                        "termux-usb -l found more than one.")
+        if index is None:
+            return None
+        device = devices[index]
+
+    chip_items = ["cp210x", "ch340"]
+    chip_index = ui.menu("Chip", chip_items, f"Device: {device}")
+    if chip_index is None:
+        return None
+    chip = chip_items[chip_index]
+
+    # A stale instance from a previous attempt would still be holding the
+    # port, and the new one fails to bind it instead of taking over - this
+    # bit us for real once (see termux_usb_bridge.py's own git log).
+    running = subprocess.run(["pgrep", "-f", "termux_usb_bridge.py"],
+                             capture_output=True, text=True).stdout.strip()
+    if running and not ui.confirm(
+            "Bridge already running",
+            "A termux_usb_bridge.py process is already running (pid(s) "
+            f"{running}) - stop it and start a fresh one?"):
+        return None
+    try:
+        _TERMUX_BRIDGE_LOG.unlink()
+    except OSError:
+        pass
+    subprocess.run(["pkill", "-f", "termux_usb_bridge.py"], capture_output=True)
+
+    cmd = f"python3 {bridge_path} --chip {chip} --baud {cfg.baud} --fd"
+    try:
+        subprocess.Popen(["termux-usb", "-e", cmd, device],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception as exc:
+        ui.msg("Could not start termux-usb", str(exc))
+        return None
+
+    deadline = time.monotonic() + 15.0
+    url, tail = None, "(no log yet)"
+    while time.monotonic() < deadline and url is None:
+        time.sleep(0.5)
+        try:
+            lines = _TERMUX_BRIDGE_LOG.read_text().splitlines()
+        except OSError:
+            continue
+        tail = "\n".join(lines[-10:])
+        for line in lines:
+            if "socket: socket://" in line:
+                url = line.split("socket: ", 1)[1].strip()
+    if not url:
+        ui.msg("Bridge did not come up in time", f"Last log lines:\n{tail}")
+        return None
+    ui.msg("Bridge started", f"Using {url}")
+    return url
 
 
 def _pick_kat_path(current: str, status: str) -> Optional[str]:
@@ -1440,7 +1539,7 @@ def cmd_settings(session: Session) -> None:
         if index is None or index == len(labels) - 1:
             return
         if index == 0:
-            value = _pick_port(cfg.port)
+            value = _pick_port(cfg.port, cfg)
             if value:
                 cfg.port = value
                 session.drop()
