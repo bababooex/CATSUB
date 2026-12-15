@@ -1393,6 +1393,22 @@ def _pick_port(current: str) -> Optional[str]:
     return f"socket://{host}:{port}"
 
 
+def _pick_kat_path(current: str, status: str) -> Optional[str]:
+    """Menu for cfg.kat_path: free text as before, plus a quick-pick for the
+    common `~/KAT` cargo build layout - only the home directory varies
+    between Termux installs, the rest (target/release/kat) comes from a
+    plain `cargo build --release` in the KAT repo."""
+    termux_default = str(Path.home() / "KAT" / "target" / "release" / "kat")
+    items = ["Type a path", f"Termux build ({termux_default})"]
+    index = ui.menu("KAT binary", items, f"Current: {current} ({status})",
+                     default=0)
+    if index is None:
+        return None
+    if index == 1:
+        return termux_default
+    return ui.ask("KAT binary path", default=current) or None
+
+
 def _settings_rows(cfg) -> List[str]:
     """Menu labels, rebuilt from the config on every iteration."""
     return [
@@ -1511,7 +1527,7 @@ def cmd_settings(session: Session) -> None:
                 current = katcli.version(cfg.kat_path) or "not found"
             except Exception:
                 current = "not available"
-            value = ui.ask(f"KAT binary path (now: {current})", cfg.kat_path)
+            value = _pick_kat_path(cfg.kat_path, current)
             if value:
                 cfg.kat_path = value
         elif index == 11:
