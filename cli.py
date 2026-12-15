@@ -1366,6 +1366,33 @@ def _decode_and_next(session: Session, path: Path) -> None:
         pass
 
 
+def _pick_port(current: str) -> Optional[str]:
+    """Menu for cfg.port: a plain device path, or host:port for the Termux
+    USB bridge (termux_usb_bridge.py), which has no /dev/ttyUSB0 to point at -
+    only a "socket://host:port" URL (see serialio.Radio.open)."""
+    is_socket = current.startswith("socket://")
+    default_host, default_port = "127.0.0.1", "9001"
+    if is_socket:
+        host, _, port = current[len("socket://"):].partition(":")
+        default_host = host or default_host
+        default_port = port or default_port
+    items = ["Device path (e.g. /dev/ttyUSB0)",
+             "TCP socket (Termux USB bridge)"]
+    index = ui.menu("Serial port", items, f"Current: {current}",
+                     default=1 if is_socket else 0)
+    if index is None:
+        return None
+    if index == 0:
+        return ui.ask("Serial port", default=("" if is_socket else current)) or None
+    host = ui.ask("Bridge host", default=default_host)
+    if not host:
+        return None
+    port = ui.ask("Bridge port", default=default_port)
+    if not port:
+        return None
+    return f"socket://{host}:{port}"
+
+
 def _settings_rows(cfg) -> List[str]:
     """Menu labels, rebuilt from the config on every iteration."""
     return [
@@ -1397,7 +1424,7 @@ def cmd_settings(session: Session) -> None:
         if index is None or index == len(labels) - 1:
             return
         if index == 0:
-            value = ui.ask("Serial port", cfg.port)
+            value = _pick_port(cfg.port)
             if value:
                 cfg.port = value
                 session.drop()
