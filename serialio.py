@@ -70,7 +70,16 @@ class Radio:
                 "pyserial is not installed - run: pip install pyserial"
             ) from exc
         try:
-            self._ser = serial.Serial(self.port, self.baud, timeout=0.05)
+            if "://" in self.port:
+                # serial.Serial() takes self.port as a literal device path even
+                # for a URL string like "socket://..." - only serial_for_url()
+                # actually dispatches on the scheme (used for the Termux USB
+                # bridge, see termux_usb_bridge.py: no real /dev/ttyUSB0 exists
+                # there, so port is "socket://127.0.0.1:<port>" instead).
+                self._ser = serial.serial_for_url(self.port, baudrate=self.baud,
+                                                   timeout=0.05)
+            else:
+                self._ser = serial.Serial(self.port, self.baud, timeout=0.05)
         except Exception as exc:  # serial.SerialException and friends
             raise RadioError(f"Cannot open {self.port}: {exc}") from exc
         # Opening the port resets the Arduino (DTR), which re-runs cc1101-tool's
