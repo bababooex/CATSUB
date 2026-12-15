@@ -32,6 +32,67 @@ pip install pyserial
 
 Then run it with `bash run.sh` or `python cli.py`. No build step, plain Python.
 
+## Running on Android (Termux)
+
+Termux (no root) cannot open `/dev/ttyUSB0` or the raw USB device directly - only
+[`termux-usb`](https://wiki.termux.com/wiki/Termux:API) (part of `termux-api`) can,
+via Android's own USB permission dialog. `termux_usb_bridge.py` (in this repo) bridges
+a CH340 or CP210x USB-UART chip into a TCP socket on localhost using that, so catsub2
+can talk to it like any other serial port, no root needed.
+
+### 1. Install prerequisites
+
+```bash
+pkg install python termux-api libusb
+pip install pyserial
+```
+
+Also install the **Termux:API** app (same source as Termux itself - both from
+F-Droid, or both from GitHub releases; mixing sources breaks `termux-usb`, see
+below) and grant it permission when asked.
+
+### 2. Start the bridge
+
+In catsub2's **Settings -> Port**, pick **"Auto-detect USB + start bridge (Termux)"**.
+It runs `termux-usb -l`, lets you pick the device (if there's more than one) and the
+chip (CH340/CP210x), starts `termux_usb_bridge.py` in the background, and sets `Port`
+to the `socket://127.0.0.1:<port>` it reports - no manual steps needed.
+
+If something goes wrong, the bridge logs every step to
+`/data/data/com.termux/files/usr/tmp/termux_usb_bridge.log` - `tail -f` it from
+another Termux session while it starts.
+
+**Make sure `Settings -> Baud rate` matches your cc1101-tool build *before*
+starting the bridge** - it's passed straight through as the real chip-to-Arduino
+UART rate, not just a cosmetic value.
+
+### 3. Build KAT with HackRF support
+
+KAT's Cargo build links against `libhackrf`, which Termux doesn't package - without
+it, the build fails at the linker step (`unable to find library -lhackrf`) and
+Decode/emit-next won't work at all. Build `libhackrf` from source once, then point
+Rust's linker at Termux's own library directory:
+
+```bash
+pkg install git cmake clang libusb pkg-config
+
+git clone https://github.com/greatscottgadgets/hackrf.git
+cd hackrf/host/libhackrf
+mkdir build && cd build
+cmake .. -DCMAKE_INSTALL_PREFIX=$PREFIX
+make -j$(nproc)
+make install
+
+cd ~/KAT   # wherever you cloned KAT
+export RUSTFLAGS="-L $PREFIX/lib"
+export C_INCLUDE_PATH="$PREFIX/include"
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+cargo build --release
+```
+
+The resulting binary ends up at `~/KAT/target/release/kat` - in catsub2's
+**Settings -> KAT binary**, the "Termux build" quick-pick already points there.
+
 ## User menu
 | Menu option | Purpose |
 |---|---|
@@ -131,7 +192,7 @@ different fob.
 
 ## TO DO
 - Fix some ui issues and make it more understandable in some parts
-- Test on android with otg cable to make this device as small as possible!
+- ~~Test on android with otg cable to make this device as small as possible!~~ works now via Termux + `termux_usb_bridge.py`, see "Running on Android (Termux)" above
 
 ## Thanks
 
