@@ -77,6 +77,7 @@ class LibUsb:
         lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
         lib.libusb_init.restype = ctypes.c_int
         lib.libusb_exit.argtypes = [ctypes.c_void_p]
+        lib.libusb_set_option.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.libusb_set_option.restype = ctypes.c_int
         lib.libusb_wrap_sys_device.argtypes = [
             ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(ctypes.c_void_p)]
@@ -96,11 +97,13 @@ class LibUsb:
         ]
         lib.libusb_bulk_transfer.restype = ctypes.c_int
 
+        # Must be set on the NULL/default context, before libusb_init() - it
+        # controls what libusb_init() itself does, not something to flip
+        # after the fact. Without it, libusb_init() scans the bus on its own
+        # and fails outright, since Termux has no permission to list it.
+        lib.libusb_set_option(None, LIBUSB_OPTION_NO_DEVICE_DISCOVERY)
         self.ctx = ctypes.c_void_p()
         _check(lib.libusb_init(ctypes.byref(self.ctx)), "libusb_init")
-        # Must come before wrap_sys_device: libusb must not try to enumerate
-        # the bus itself (it has no permission to), only use the fd we hand it.
-        lib.libusb_set_option(self.ctx, LIBUSB_OPTION_NO_DEVICE_DISCOVERY)
 
     def wrap(self, fd: int) -> ctypes.c_void_p:
         handle = ctypes.c_void_p()
