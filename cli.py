@@ -1382,7 +1382,8 @@ def _pick_port(current: str, cfg) -> Optional[str]:
         default_port = port or default_port
     items = ["Device path (e.g. /dev/ttyUSB0)",
              "TCP socket (Termux USB bridge)",
-             "Auto-detect USB + start bridge (Termux)"]
+             "Auto-detect USB + start bridge (Termux)",
+             "Stop bridge (Termux)"]
     index = ui.menu("Serial port", items, f"Current: {current}",
                      default=1 if is_socket else 0)
     if index is None:
@@ -1397,7 +1398,20 @@ def _pick_port(current: str, cfg) -> Optional[str]:
         if not port:
             return None
         return f"socket://{host}:{port}"
+    if index == 3:
+        _termux_usb_stop()
+        return None
     return _termux_usb_autostart(cfg)
+
+
+def _termux_usb_stop() -> None:
+    running = subprocess.run(["pgrep", "-f", "termux_usb_bridge.py"],
+                             capture_output=True, text=True).stdout.strip()
+    if not running:
+        ui.msg("Nothing to stop", "No termux_usb_bridge.py process is running.")
+        return
+    subprocess.run(["pkill", "-f", "termux_usb_bridge.py"], capture_output=True)
+    ui.msg("Bridge stopped", f"Stopped pid(s) {running}.")
 
 
 _TERMUX_BRIDGE_LOG = Path("/data/data/com.termux/files/usr/tmp/termux_usb_bridge.log")
@@ -1463,6 +1477,18 @@ def _termux_usb_autostart(cfg) -> Optional[str]:
     except OSError:
         pass
     subprocess.run(["pkill", "-f", "termux_usb_bridge.py"], capture_output=True)
+
+    # termux-usb -e alone does not reliably prompt for permission the first
+    # time (confirmed on hardware: it just silently does nothing without a
+    # prior grant) - request it explicitly first and wait for the Android
+    # dialog, same as a manual `termux-usb -r <device>` would.
+    ui.msg("Grant USB permission",
+          "Android will ask for permission to access the USB device - allow it.")
+    try:
+        subprocess.run(["termux-usb", "-r", device], timeout=30)
+    except Exception as exc:
+        ui.msg("termux-usb -r failed", str(exc))
+        return None
 
     cmd = f"python3 {bridge_path} --chip {chip} --baud {cfg.baud} --fd"
     try:
