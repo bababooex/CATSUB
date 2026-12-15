@@ -191,6 +191,16 @@ def _wt_gauge(title: str, lead_in: float, seconds: float,
     mode = backend()
     if mode != "dialog":
         return None
+    # Disabled: dialog's gauge needs its "XXX\n<percent>\n<message>\nXXX\n"
+    # protocol to update the label live - confirmed broken the same way as
+    # whiptail's plain gauge on at least one real dialog build (Termux): it
+    # sits showing the opening text with no live countdown, the exact
+    # "nothing happens until it ends" report this function already avoids
+    # for whiptail. Until that is pinned to a specific dialog version, always
+    # fall through to the terminal countdown below instead - plain, but
+    # confirmed to work everywhere. Re-enable (delete this return) once a
+    # dialog build is confirmed to animate the gauge correctly.
+    return None
     exe = _which((mode,))
     if not exe:
         return None
