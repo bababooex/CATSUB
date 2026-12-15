@@ -328,17 +328,37 @@ def main(argv=None) -> int:
                      help="appended by `termux-usb -e ... --fd` - do not pass by hand")
     args = ap.parse_args(argv)
 
-    usb = LibUsb()
-    handle = usb.wrap(args.fd)
+    def step(msg: str) -> None:
+        print(f"[bridge] {msg}", flush=True)
+
     try:
-        _check(usb.lib.libusb_claim_interface(handle, args.interface), "claim_interface")
-        bulk_in, bulk_out = find_bulk_endpoints(usb, handle, args.interface)
-        CHIPS[args.chip](usb, handle, args.baud)
-        run_bridge(usb, handle, bulk_in, bulk_out)
-    finally:
-        usb.lib.libusb_release_interface(handle, args.interface)
-        usb.lib.libusb_close(handle)
-        usb.lib.libusb_exit(usb.ctx)
+        step("loading libusb and calling libusb_init()...")
+        usb = LibUsb()
+        step("libusb_init ok, wrapping fd %d..." % args.fd)
+        handle = usb.wrap(args.fd)
+        step("wrap_sys_device ok, claiming interface %d..." % args.interface)
+        try:
+            _check(usb.lib.libusb_claim_interface(handle, args.interface), "claim_interface")
+            step("interface claimed, reading config descriptor for endpoints...")
+            bulk_in, bulk_out = find_bulk_endpoints(usb, handle, args.interface)
+            step(f"endpoints found: in=0x{bulk_in:02x} out=0x{bulk_out:02x}, "
+                 f"initializing {args.chip} at {args.baud} baud...")
+            CHIPS[args.chip](usb, handle, args.baud)
+            step("chip initialized, starting pty bridge...")
+            run_bridge(usb, handle, bulk_in, bulk_out)
+        finally:
+            usb.lib.libusb_release_interface(handle, args.interface)
+            usb.lib.libusb_close(handle)
+            usb.lib.libusb_exit(usb.ctx)
+    except BaseException as exc:  # noqa: BLE001 - deliberately broad, see below
+        # Printed to stdout on purpose, not left to the default stderr
+        # traceback: termux-usb's `-e` has not been confirmed to forward
+        # stderr the same way it forwards stdout.
+        import traceback
+        print("[bridge] FAILED:", flush=True)
+        traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
+        raise
     return 0
 
 
