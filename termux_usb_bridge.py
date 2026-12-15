@@ -1,7 +1,16 @@
-"""Bridge a CH340 or CP210x USB-UART chip into a PTY, for Termux without root.
+"""Bridge a CH340 or CP210x USB-UART chip into a TCP socket, for Termux
+without root.
 
-catsub2 itself needs no changes to use this: point Settings -> port at the
-pty path this prints, same as any other serial port.
+catsub2 itself needs no changes to use this: point Settings -> port at
+"socket://127.0.0.1:9001" (or whatever --port prints) - pyserial supports
+that URL scheme natively.
+
+A pty (the first version of this script) does not work here: its slave
+node is owner-only, and chmod()-ing it open is blocked outright on Android
+(confirmed on hardware - EACCES even on a file this same process just
+created). A plain TCP socket on localhost has no file-permission layer at
+all, so it does not matter that termux-usb -e may run this script under a
+different app UID than the one catsub2 runs as.
 
 Why this exists: an unrooted Android app cannot open /dev/ttyUSB0 or
 /dev/bus/usb/... directly - only `termux-usb` (part of termux-api) can, by
@@ -23,8 +32,10 @@ Usage (Termux, after `pkg install termux-api libusb` + the Termux:API app
 
 termux-usb appends the granted fd as the final argument of that command, so
 the trailing "--fd" above is intentional - it becomes "--fd <number>". The
-bridge then prints the pty path to use (e.g. "pty: /dev/pts/3") and relays
-bytes until interrupted (Ctrl-C) or the device disappears.
+bridge then prints the socket URL to use (e.g.
+"socket: socket://127.0.0.1:9001") and relays bytes for one connection at a
+time until interrupted (Ctrl-C) or the device disappears - catsub2 can be
+stopped and restarted against the same running bridge.
 
 Untested on real hardware as written - the protocol constants are transcribed
 from the kernel sources, but libusb-over-Termux specifics (endpoint
@@ -36,7 +47,7 @@ import argparse
 import ctypes
 import ctypes.util
 import os
-import pty
+import socket
 import struct
 import sys
 import threading
@@ -282,17 +293,39 @@ CHIPS = {"ch340": ch340_init, "cp210x": cp210x_init}
 
 # ---------------------------------- bridge -----------------------------------
 
-def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int) -> None:
-    master_fd, slave_fd = pty.openpty()
-    # termux-usb -e runs this under the Termux:API app's own UID, not
-    # Termux's - a pty slave is owner-only by default, so catsub2 (running
-    # as plain Termux) gets EACCES opening it unless it is world-accessible.
-    os.fchmod(slave_fd, 0o666)
-    slave_path = os.ttyname(slave_fd)
-    log(f"pty: {slave_path}")
+def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int, port: int) -> None:
+    """Relay bytes between the USB bulk endpoints and a TCP socket on
+    localhost - not a pty: a pty slave is owner-only, chmod() to open it up
+    is blocked outright on Android (confirmed on hardware, EACCES even on a
+    file this same process just created), and termux-usb -e may in any case
+    run this under a different app UID than the one catsub2 runs as. A TCP
+    socket has no such file-permission layer - any UID can connect to
+    127.0.0.1. catsub2's Settings -> port becomes "socket://127.0.0.1:<port>"
+    (pyserial supports that URL scheme natively, no code changes needed)."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(1)
+    bound_port = srv.getsockname()[1]
+    log(f"socket: socket://127.0.0.1:{bound_port}")
     log("Set this as catsub2's Settings -> port, then start it in another "
         "session. Ctrl-C here stops the bridge.")
 
+    try:
+        while True:
+            log(f"waiting for a connection on 127.0.0.1:{bound_port}...")
+            conn, addr = srv.accept()
+            log(f"connected: {addr}")
+            _relay_one(usb, handle, bulk_in, bulk_out, conn)
+            log("connection closed, waiting for the next one "
+                "(Ctrl-C to stop the bridge)...")
+    except KeyboardInterrupt:
+        log("Ctrl-C received, stopping...")
+    finally:
+        srv.close()
+
+
+def _relay_one(usb: LibUsb, handle, bulk_in: int, bulk_out: int, conn: socket.socket) -> None:
     stop = threading.Event()
 
     def from_usb() -> None:
@@ -305,15 +338,15 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int) -> None:
                 return
             if chunk:
                 try:
-                    os.write(master_fd, chunk)
+                    conn.sendall(chunk)
                 except OSError:
                     stop.set()
                     return
 
-    def from_pty() -> None:
+    def from_socket() -> None:
         while not stop.is_set():
             try:
-                chunk = os.read(master_fd, 4096)
+                chunk = conn.recv(4096)
             except OSError:
                 stop.set()
                 return
@@ -328,25 +361,21 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int) -> None:
                 return
 
     reader = threading.Thread(target=from_usb, daemon=True)
-    writer = threading.Thread(target=from_pty, daemon=True)
+    writer = threading.Thread(target=from_socket, daemon=True)
     reader.start()
     writer.start()
     try:
         while not stop.is_set():
             time.sleep(0.2)
-    except KeyboardInterrupt:
-        log("Ctrl-C received, stopping...")
     finally:
         stop.set()
-        # Join before closing fds/releasing the USB interface in main()'s own
-        # finally - both threads poll `stop` at most every 200ms, so this is
-        # bounded. Skipping this was a real bug: closing the libusb handle
-        # while from_usb() was still mid-call raced it into a spurious
-        # LIBUSB_ERROR_NO_DEVICE (-4), which looked like a real failure.
+        # Join before returning (the caller then loops back to accept() and
+        # this connection's fds are gone) - both threads poll `stop` at most
+        # every 200ms, so this is bounded. Skipping this raced a still-live
+        # thread against the next connection/USB teardown, see git log.
         reader.join(timeout=1.0)
         writer.join(timeout=1.0)
-        os.close(slave_fd)
-        os.close(master_fd)
+        conn.close()
 
 
 def main(argv=None) -> int:
@@ -354,6 +383,8 @@ def main(argv=None) -> int:
     ap.add_argument("--chip", choices=sorted(CHIPS), required=True)
     ap.add_argument("--baud", type=int, required=True)
     ap.add_argument("--interface", type=int, default=0)
+    ap.add_argument("--port", type=int, default=9001,
+                     help="TCP port to listen on for catsub2's socket:// connection")
     ap.add_argument("--fd", type=int, required=True,
                      help="appended by `termux-usb -e ... --fd` - do not pass by hand")
     args = ap.parse_args(argv)
@@ -372,8 +403,8 @@ def main(argv=None) -> int:
             log(f"endpoints found: in=0x{bulk_in:02x} out=0x{bulk_out:02x}, "
                 f"initializing {args.chip} at {args.baud} baud...")
             CHIPS[args.chip](usb, handle, args.baud)
-            log("chip initialized, starting pty bridge...")
-            run_bridge(usb, handle, bulk_in, bulk_out)
+            log("chip initialized, starting socket bridge...")
+            run_bridge(usb, handle, bulk_in, bulk_out, args.port)
         finally:
             usb.lib.libusb_release_interface(handle, args.interface)
             usb.lib.libusb_close(handle)
