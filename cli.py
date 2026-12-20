@@ -1456,7 +1456,7 @@ def _termux_usb_autostart(cfg) -> Optional[str]:
             return None
         device = devices[index]
 
-    chip_items = ["cp210x", "ch340"]
+    chip_items = ["cp210x", "ch340", "ft232r"]
     chip_index = ui.menu("Chip", chip_items, f"Device: {device}")
     if chip_index is None:
         return None

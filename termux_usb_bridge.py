@@ -1,4 +1,4 @@
-"""Bridge a CH340 or CP210x USB-UART chip into a TCP socket, for Termux
+"""Bridge a CH340, CP210x or FT232R USB-UART chip into a TCP socket, for Termux
 without root.
 
 catsub2 itself needs no changes to use this: point Settings -> port at
@@ -20,7 +20,7 @@ a bare fd - it expects to open a device path itself - and pyusb's own
 support for wrapping an existing fd (pyusb#287) is still an unmerged draft.
 So this talks to libusb directly via ctypes, using the real (mainline,
 no fork needed) libusb_wrap_sys_device() to turn that fd into a usable
-libusb device handle, then reimplements just enough of the CH340/CP210x
+libusb device handle, then reimplements just enough of the CH340/CP210x/FT232R
 vendor protocol (control + bulk transfers) to move bytes - all based on the
 Linux kernel's own ch341.c/cp210x.c drivers, not reverse engineering.
 
@@ -288,7 +288,49 @@ def cp210x_init(usb: LibUsb, handle, baud: int, interface: int = 0) -> None:
     usb.control_out(handle, _CP210X_HOST_TO_IFC, _CP210X_SET_MHS, 0x0303, interface)
 
 
-CHIPS = {"ch340": ch340_init, "cp210x": cp210x_init}
+# --------------------------------- FT232R -----------------------------------
+# Transcribed from drivers/usb/serial/ftdi_sio.{c,h} (Linux kernel). FTDI
+# vendor requests target the device (bmRequestType 0x40), not an interface
+# like CP210x's do - there is no per-interface wIndex to thread through.
+
+_FTDI_OUT = 0x40
+_FTDI_REQ_RESET = 0
+_FTDI_REQ_MODEM_CTRL = 1
+_FTDI_REQ_SET_FLOW_CTRL = 2
+_FTDI_REQ_SET_BAUDRATE = 3
+_FTDI_REQ_SET_DATA = 4
+_FTDI_DIVFRAC = (0, 3, 2, 4, 1, 5, 6, 7)
+
+
+def _ftdi_divisor(baud: int) -> int:
+    """24MHz/2 base clock divisor, ftdi_232bm_baud_to_divisor (used by
+    FT232R, FT232B, FT2232C and FTX alike) - a 3-bit fractional part packed
+    into bits 14-15 (plus bit 16 for the eighth code) via divfrac/divisor3,
+    with the two documented special cases for the highest two bauds."""
+    divisor3 = round(48_000_000 / (2 * baud))
+    divisor = divisor3 >> 3
+    divisor |= _FTDI_DIVFRAC[divisor3 & 0x7] << 14
+    if divisor == 1:
+        divisor = 0
+    elif divisor == 0x4001:
+        divisor = 1
+    return divisor
+
+
+def ftdi_init(usb: LibUsb, handle, baud: int) -> None:
+    usb.control_out(handle, _FTDI_OUT, _FTDI_REQ_RESET, 0, 0)  # 0 = full reset
+    divisor = _ftdi_divisor(baud)
+    usb.control_out(handle, _FTDI_OUT, _FTDI_REQ_SET_BAUDRATE,
+                     divisor & 0xFFFF, (divisor >> 16) & 0xFFFF)
+    usb.control_out(handle, _FTDI_OUT, _FTDI_REQ_SET_DATA, 0x0008, 0)  # 8N1
+    usb.control_out(handle, _FTDI_OUT, _FTDI_REQ_SET_FLOW_CTRL, 0, 0)  # none
+    usb.control_out(handle, _FTDI_OUT, _FTDI_REQ_MODEM_CTRL, 0x0101, 0)  # DTR high
+    usb.control_out(handle, _FTDI_OUT, _FTDI_REQ_MODEM_CTRL, 0x0202, 0)  # RTS high
+    # DTR and RTS cannot be set in one message (FTDI_SIO_SET_MODEM_CTRL
+    # takes exactly one bit pair per call), hence the two calls above.
+
+
+CHIPS = {"ch340": ch340_init, "cp210x": cp210x_init, "ft232r": ftdi_init}
 
 
 # ---------------------------------- bridge -----------------------------------

@@ -37,7 +37,7 @@ Then run it with `bash run.sh` or `python cli.py`. No build step, plain Python.
 Termux (no root) cannot open `/dev/ttyUSB0` or the raw USB device directly - only
 [`termux-usb`](https://wiki.termux.com/wiki/Termux:API) (part of `termux-api`) can,
 via Android's own USB permission dialog. `termux_usb_bridge.py` (in this repo) bridges
-a CH340 or CP210x USB-UART chip into a TCP socket on localhost using that, so CATSUB
+a CH340, CP210x or FT232R USB-UART chip into a TCP socket on localhost using that, so CATSUB
 can talk to it like any other serial port, no root needed.
 
 ### 1. Install prerequisites
@@ -55,7 +55,7 @@ below) and grant it permission when asked.
 
 In CATSUB's **Settings -> Port**, pick **"Auto-detect USB + start bridge (Termux)"**.
 It runs `termux-usb -l`, lets you pick the device (if there's more than one) and the
-chip (CH340/CP210x), starts `termux_usb_bridge.py` in the background, and sets `Port`
+chip (CH340/CP210x/FT232R), starts `termux_usb_bridge.py` in the background, and sets `Port`
 to the `socket://127.0.0.1:<port>` it reports - no manual steps needed.
 
 If something goes wrong, the bridge logs every step to
