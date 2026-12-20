@@ -1385,7 +1385,7 @@ def _pick_port(current: str, cfg) -> Optional[str]:
              "Auto-detect USB + start bridge (Termux)",
              "Stop bridge (Termux)"]
     index = ui.menu("Serial port", items, f"Current: {current}",
-                     default=1 if is_socket else 0)
+                     default=2 if is_socket else 0)
     if index is None:
         return None
     if index == 0:
