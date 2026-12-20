@@ -55,7 +55,7 @@ below) and grant it permission when asked.
 
 In CATSUB's **Settings -> Port**, pick **"Auto-detect USB + start bridge (Termux)"**.
 It runs `termux-usb -l`, lets you pick the device (if there's more than one) and the
-chip (CH340/CP210x/FT232R), starts `termux_usb_bridge.py` in the background, and sets `Port`
+chip (CH340/CP210x/FT232R, last two were tested), starts `termux_usb_bridge.py` in the background, and sets `Port`
 to the `socket://127.0.0.1:<port>` it reports - no manual steps needed.
 
 If something goes wrong, the bridge logs every step to
