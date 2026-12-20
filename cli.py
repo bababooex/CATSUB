@@ -1236,7 +1236,7 @@ def _decode_and_next(session: Session, path: Path) -> None:
     # (Flipper/HackRF/etc, already calibrated there), not with this tool's playraw.
     if not ui.confirm("Next code", "Generate the next rolling code with KAT (--emit-next)?"):
         return
-    button = ui.ask("Button (optional)", "lock / unlock / trunk / panic, or blank for the captured one")
+    button = _pick_button()
     steps = ui.ask_int("Steps ahead", "How many presses ahead? (1 = the next code)", default=1, lo=1, hi=256)
     if steps is None:
         return
@@ -1367,6 +1367,21 @@ def _decode_and_next(session: Session, path: Path) -> None:
         out.unlink()
     except OSError:
         pass
+
+
+def _pick_button() -> Optional[str]:
+    """Menu for --emit-next's optional button override: the common ones as a
+    one-tap pick, free text for anything else, or keep the captured button
+    (the default either way - cancelling this menu does the same, since
+    emit_next() already treats None as "use the captured one")."""
+    items = ["Keep captured button", "Lock", "Unlock", "Trunk", "Panic", "Custom..."]
+    index = ui.menu("Button", items,
+                    "Which button should the next code be built for?")
+    if index is None or index == 0:
+        return None
+    if index == len(items) - 1:
+        return ui.ask("Button", default="") or None
+    return items[index].lower()
 
 
 def _pick_port(current: str, cfg) -> Optional[str]:
