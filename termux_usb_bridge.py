@@ -182,9 +182,12 @@ def _check(rc: int, what: str, allow: tuple = ()) -> int:
 
 
 def find_bulk_endpoints(usb: LibUsb, handle, interface: int = 0) -> tuple:
-    """(bulk_in_ep, bulk_out_ep) for `interface`, by parsing the raw USB
-    configuration descriptor ourselves - avoids depending on libusb's parsed
-    struct layout (ctypes Structure fields would have to match it exactly)."""
+    """(bulk_in_ep, bulk_out_ep, bulk_in_max_packet_size) for `interface`, by
+    parsing the raw USB configuration descriptor ourselves - avoids depending
+    on libusb's parsed struct layout (ctypes Structure fields would have to
+    match it exactly). The packet size matters for FTDI chips, which prepend
+    a 2-byte status header to every single USB packet, not just every read -
+    see ftdi_strip_status_bytes()."""
     raw = usb.control_in(handle, 0x80, 0x06, (USB_DESC_TYPE_CONFIG << 8) | 0, 0, 512)
     if len(raw) < 9:
         raise RuntimeError("config descriptor too short")
@@ -195,6 +198,7 @@ def find_bulk_endpoints(usb: LibUsb, handle, interface: int = 0) -> tuple:
     pos = 0
     current_if = None
     bulk_in = bulk_out = None
+    bulk_in_packet_size = 64
     while pos + 2 <= len(raw):
         length = raw[pos]
         if length < 2:
@@ -208,12 +212,13 @@ def find_bulk_endpoints(usb: LibUsb, handle, interface: int = 0) -> tuple:
             if (attrs & USB_ENDPOINT_TYPE_MASK) == USB_ENDPOINT_TYPE_BULK:
                 if address & USB_ENDPOINT_DIR_IN:
                     bulk_in = address
+                    bulk_in_packet_size = struct.unpack_from("<H", raw, pos + 4)[0] or 64
                 else:
                     bulk_out = address
         pos += length
     if bulk_in is None or bulk_out is None:
         raise RuntimeError(f"no bulk endpoint pair found on interface {interface}")
-    return bulk_in, bulk_out
+    return bulk_in, bulk_out, bulk_in_packet_size
 
 
 # --------------------------------- CH340 ------------------------------------
@@ -335,7 +340,23 @@ CHIPS = {"ch340": ch340_init, "cp210x": cp210x_init, "ft232r": ftdi_init}
 
 # ---------------------------------- bridge -----------------------------------
 
-def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int, port: int) -> None:
+def ftdi_strip_status_bytes(data: bytes, packet_size: int) -> bytes:
+    """FTDI chips prepend a 2-byte modem/line status header to every single
+    USB packet on the bulk IN endpoint, not just every read - a transfer
+    spanning several packets has one header per packet_size-sized chunk (the
+    last chunk may be shorter than packet_size, but still carries its own
+    2-byte header). Left stripped, this reads as a repeating 1-2 byte
+    garbage pattern interleaved with the real data."""
+    if packet_size <= 2:
+        return data
+    out = bytearray()
+    for start in range(0, len(data), packet_size):
+        out += data[start + 2:start + packet_size]
+    return bytes(out)
+
+
+def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int, port: int,
+              strip_in=None) -> None:
     """Relay bytes between the USB bulk endpoints and a TCP socket on
     localhost - not a pty: a pty slave is owner-only, chmod() to open it up
     is blocked outright on Android (confirmed on hardware, EACCES even on a
@@ -343,7 +364,10 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int, port: int) -> N
     run this under a different app UID than the one catsub2 runs as. A TCP
     socket has no such file-permission layer - any UID can connect to
     127.0.0.1. catsub2's Settings -> port becomes "socket://127.0.0.1:<port>"
-    (pyserial supports that URL scheme natively, no code changes needed)."""
+    (pyserial supports that URL scheme natively, no code changes needed).
+
+    `strip_in`, when given, is applied to every chunk read from the USB side
+    before it goes out to the socket - see ftdi_strip_status_bytes()."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
@@ -358,7 +382,7 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int, port: int) -> N
             log(f"waiting for a connection on 127.0.0.1:{bound_port}...")
             conn, addr = srv.accept()
             log(f"connected: {addr}")
-            _relay_one(usb, handle, bulk_in, bulk_out, conn)
+            _relay_one(usb, handle, bulk_in, bulk_out, conn, strip_in)
             log("connection closed, waiting for the next one "
                 "(Ctrl-C to stop the bridge)...")
     except KeyboardInterrupt:
@@ -367,7 +391,8 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int, port: int) -> N
         srv.close()
 
 
-def _relay_one(usb: LibUsb, handle, bulk_in: int, bulk_out: int, conn: socket.socket) -> None:
+def _relay_one(usb: LibUsb, handle, bulk_in: int, bulk_out: int,
+               conn: socket.socket, strip_in=None) -> None:
     stop = threading.Event()
 
     def from_usb() -> None:
@@ -379,6 +404,10 @@ def _relay_one(usb: LibUsb, handle, bulk_in: int, bulk_out: int, conn: socket.so
                 stop.set()
                 return
             if chunk:
+                if strip_in is not None:
+                    chunk = strip_in(chunk)
+                if not chunk:
+                    continue
                 try:
                     conn.sendall(chunk)
                 except OSError:
@@ -441,12 +470,16 @@ def main(argv=None) -> int:
         try:
             _check(usb.lib.libusb_claim_interface(handle, args.interface), "claim_interface")
             log("interface claimed, reading config descriptor for endpoints...")
-            bulk_in, bulk_out = find_bulk_endpoints(usb, handle, args.interface)
-            log(f"endpoints found: in=0x{bulk_in:02x} out=0x{bulk_out:02x}, "
-                f"initializing {args.chip} at {args.baud} baud...")
+            bulk_in, bulk_out, bulk_in_packet_size = find_bulk_endpoints(
+                usb, handle, args.interface)
+            log(f"endpoints found: in=0x{bulk_in:02x} (packet {bulk_in_packet_size}) "
+                f"out=0x{bulk_out:02x}, initializing {args.chip} at {args.baud} baud...")
             CHIPS[args.chip](usb, handle, args.baud)
             log("chip initialized, starting socket bridge...")
-            run_bridge(usb, handle, bulk_in, bulk_out, args.port)
+            strip_in = None
+            if args.chip == "ft232r":
+                strip_in = lambda chunk: ftdi_strip_status_bytes(chunk, bulk_in_packet_size)
+            run_bridge(usb, handle, bulk_in, bulk_out, args.port, strip_in)
         finally:
             usb.lib.libusb_release_interface(handle, args.interface)
             usb.lib.libusb_close(handle)
