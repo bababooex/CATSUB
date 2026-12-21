@@ -149,7 +149,7 @@ signal you're calibrating against if you know it - a protocol's documented TE is
 not always the same as what a specific fob/preset actually transmits, and a
 wrong number can miscalibrate without looking wrong.
 
-My calibrated values are for **example effective 64.44 us for FM476 and
+My calibrated values are for **example effective 57.17 us for FM476 and
 61.09 us for OOK270**, you can try these if your calibration fails (your values will
 be very similar).
 
