@@ -106,6 +106,7 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 | 7. Quit | Same as cancel, exits program |
 
 ### Settings
+- Port - allows to set device path / important for android, running in termux (android guide)
 - Baud rate - this needs to match baud rate of cc1101-tool, higher speeds are recommended (for me, with 8 MHz external crystal 250000 baud is optimal)
 - Frequency - global frequency configuration, makes this default selected before receiving, you can change it directly before recording too
 - Preset - global preset (modulation) configuration, makes this default selected before receiving, you can change it directly before recording too
@@ -119,6 +120,7 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 - Work directory - sets data save directory, leave at default
 - Denoise before export - turns on denoiser, this basically merges lone us pulses together
 - Denoise threshold - sets the merging, rxraw step * N samples
+- UI backend - tool displaying option, fixes some bugs on android (plain is recommended, atleast based on my testing)
 - Back - go back to menu
 
 ## How to use the tool?
