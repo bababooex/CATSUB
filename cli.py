@@ -1556,6 +1556,28 @@ def _pick_kat_path(current: str, status: str) -> Optional[str]:
     return ui.ask("KAT binary path", default=current) or None
 
 
+def _pick_ui_backend(current: str) -> Optional[str]:
+    """Menu for cfg.ui: auto-detect (whiptail/dialog -> curses -> plain, see
+    ui.backend()) or force one. Some dialog builds (confirmed on at least one
+    real Termux install) do not animate the countdown gauge or reliably
+    submit an unedited --inputbox default - plain sidesteps both, at the
+    cost of the nicer boxes."""
+    items = ["auto", "whiptail", "dialog", "curses", "plain"]
+    try:
+        index = items.index(current)
+    except ValueError:
+        index = 0
+    choice = ui.menu("UI backend", items,
+                     f"Currently resolves to: {ui.backend()}\n\n"
+                     "plain is the most reliable if whiptail/dialog act up "
+                     "(seen: countdown not animating, an --inputbox default "
+                     "not submitted on Enter) - at the cost of the nicer boxes.",
+                     default=index)
+    if choice is None:
+        return None
+    return items[choice]
+
+
 def _settings_rows(cfg) -> List[str]:
     """Menu labels, rebuilt from the config on every iteration."""
     return [
@@ -1574,6 +1596,7 @@ def _settings_rows(cfg) -> List[str]:
         f"Work directory: {cfg.work_dir}",
         f"Denoise before export: {'on' if getattr(cfg, 'denoise_enabled', False) else 'off'}",
         f"Denoise threshold: {getattr(cfg, 'denoise_min_samples', 2)} samples",
+        f"UI backend: {getattr(cfg, 'ui', 'auto')} (now using {ui.backend()})",
         "Back",
     ]
 
@@ -1704,6 +1727,15 @@ def cmd_settings(session: Session) -> None:
                 default=getattr(cfg, "denoise_min_samples", 2), lo=1, hi=20)
             if value:
                 cfg.denoise_min_samples = value
+        elif index == 14:
+            value = _pick_ui_backend(getattr(cfg, "ui", "auto"))
+            if value is not None:
+                cfg.ui = value
+                if value == "auto":
+                    os.environ.pop("CATSUB_UI", None)
+                else:
+                    os.environ["CATSUB_UI"] = value
+                ui.reset()
 
         config.save(cfg)
 
