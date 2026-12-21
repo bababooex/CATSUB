@@ -40,6 +40,7 @@ class Capture:
     seconds: float
     report: dict = field(default_factory=dict)
     freq_mhz: float = 0.0
+    preset: str = ""
     started_at: float = 0.0
 
     @property
@@ -110,7 +111,8 @@ def _looks_like_signal(frames: List[list], min_runs: int = 10) -> bool:
 
 def capture_recraw_with_retry(
     radio, cfg, max_attempts: int = 3, step_us: Optional[int] = None,
-    freq_mhz: Optional[float] = None, min_gap_samples: Optional[int] = None,
+    freq_mhz: Optional[float] = None, preset: Optional[str] = None,
+    min_gap_samples: Optional[int] = None,
     trigger_timeout: float = 30.0,
     on_attempt: Optional[Callable[[int, int], None]] = None,
 ) -> Capture:
@@ -128,7 +130,8 @@ def capture_recraw_with_retry(
     freq = float(freq_mhz if freq_mhz is not None else cfg.freq_mhz)
     gap = int(min_gap_samples if min_gap_samples is not None
               else getattr(cfg, "min_gap_samples", 400))
-    configure_rx(radio, freq, cfg.preset)
+    preset_used = preset if preset is not None else cfg.preset
+    configure_rx(radio, freq, preset_used)
 
     last: Optional[Capture] = None
     for attempt in range(1, max(1, max_attempts) + 1):
@@ -145,7 +148,7 @@ def capture_recraw_with_retry(
         report = parse.capture_report(runs, cfg.buffer_bytes)
         last = Capture(
             runs=runs, frames=frames, hex_text=payload, step_us=step,
-            seconds=0.0, report=report, freq_mhz=freq,
+            seconds=0.0, report=report, freq_mhz=freq, preset=preset_used,
             started_at=time.monotonic(),
         )
         if _looks_like_signal(frames):
@@ -154,7 +157,7 @@ def capture_recraw_with_retry(
 
 
 def capture(radio, cfg, seconds: float, step_us: Optional[int] = None,
-            freq_mhz: Optional[float] = None,
+            freq_mhz: Optional[float] = None, preset: Optional[str] = None,
             min_gap_samples: Optional[int] = None,
             on_start: Optional[Callable[[float], None]] = None) -> Capture:
     """One rxraw time window -> runs -> frames -> report.
@@ -166,7 +169,8 @@ def capture(radio, cfg, seconds: float, step_us: Optional[int] = None,
     freq = float(freq_mhz if freq_mhz is not None else cfg.freq_mhz)
     gap = int(min_gap_samples if min_gap_samples is not None
               else getattr(cfg, "min_gap_samples", 400))
-    configure_rx(radio, freq, cfg.preset)
+    preset_used = preset if preset is not None else cfg.preset
+    configure_rx(radio, freq, preset_used)
     # Same buffer as recraw/addraw-playraw (see module docstring) - clear
     # whatever is left over from the previous capture/transmission before
     # starting a fresh window, or its tail can bleed into this one.
@@ -193,5 +197,6 @@ def capture(radio, cfg, seconds: float, step_us: Optional[int] = None,
         seconds=seconds,
         report=parse.capture_report(runs, cfg.buffer_bytes),
         freq_mhz=freq,
+        preset=preset_used,
         started_at=started[0],
     )

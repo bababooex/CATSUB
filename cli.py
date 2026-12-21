@@ -121,14 +121,15 @@ def _read_tx_meta(sub_path: Path) -> Optional[Tuple[float, Optional[float]]]:
 
 
 def _raw_dump(cap, cfg, label: str) -> str:
+    preset = cap.preset or cfg.preset
     header = [
         "# CATSUB raw capture",
         f"# source: {label}",
         f"# time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         f"# frequency: {cap.freq_mhz or cfg.freq_mhz:g} MHz",
-        f"# preset: {cfg.preset}",
+        f"# preset: {preset}",
         f"# rxraw step: {cap.step_us} us"
-        f" (effective {cap.step_us + cfg.overhead_for()} us)",
+        f" (effective {cap.step_us + cfg.overhead_for(preset)} us)",
         f"# window: {cap.seconds:g} s",
         f"# runs: {cap.report.get('runs', 0)}",
         f"# samples: {cap.report.get('total_samples', 0)}",
@@ -238,21 +239,22 @@ def pick_frequency(cfg, default_mhz: Optional[float] = None) -> Optional[float]:
     return freq
 
 
-def pick_preset(cfg) -> Optional[str]:
+def pick_preset(cfg, default_preset: Optional[str] = None) -> Optional[str]:
+    current = default_preset if default_preset is not None else cfg.preset
     keys = list(presets.PRESETS)
     items = [f"{key}  ({presets.sub_name(key)})" for key in keys]
-    items.append(f"Keep {cfg.preset}")
+    items.append(f"Keep {current}")
     default = len(items) - 1
     index = ui.menu(
         "Preset",
         items,
-        f"Current: {cfg.preset}\nModulation / bandwidth profile used by the firmware.",
+        f"Current: {current}\nModulation / bandwidth profile used by the firmware.",
         default=default,
     )
     if index is None:
         return None
     if index == len(items) - 1:
-        return cfg.preset
+        return current
     return keys[index]
 
 
@@ -385,9 +387,14 @@ def _choose_frame(info: dict, title: str = "Frame to convert") -> Optional[int]:
 # ------------------------------- save dialog ---------------------------------
 
 def _save_frame(frame, cap, cfg, label: str) -> Optional[Path]:
-    """Turn one frame into a .sub file, asking for the effective step."""
+    """Turn one frame into a .sub file, asking for the effective step.
+
+    Uses cap.freq_mhz/cap.preset throughout - what THIS capture actually used
+    (a one-off override, or the Settings default at the time) - never cfg's
+    current values, which may have moved on to a different fob/preset since."""
     step = float(cap.step_us)
-    effective = step + cfg.overhead_for()
+    preset = cap.preset or cfg.preset
+    effective = step + cfg.overhead_for(preset)
     report = parse.frame_report(frame, step)
     value = ui.ask_float(
         "Effective step in us",
@@ -395,7 +402,7 @@ def _save_frame(frame, cap, cfg, label: str) -> Optional[Path]:
         f"{report['duration_us'] / 1000.0:.1f} ms, "
         f"shortest run {report['min_run_samples']} sample(s)\n\n"
         f"Effective step = rxraw step ({step:g}) + firmware overhead for "
-        f"{cfg.preset} ({cfg.overhead_for():g}) = {effective:g} us.\n"
+        f"{preset} ({cfg.overhead_for(preset):g}) = {effective:g} us.\n"
         "Fine tune it if KAT does not decode the result.",
         effective,
     )
@@ -409,9 +416,10 @@ def _save_frame(frame, cap, cfg, label: str) -> Optional[Path]:
     if not pulses:
         ui.msg("Nothing to save", "This frame has no pulses.")
         return None
-    freq_hz = int(round(cfg.freq_mhz * 1e6))
-    sub_text = parse.pulses_to_sub(pulses, freq_hz, presets.sub_name(cfg.preset))
-    name = f"sub_{cfg.freq_mhz:g}MHz_{cfg.preset}_{_stamp()}.sub"
+    freq_mhz = cap.freq_mhz or cfg.freq_mhz
+    freq_hz = int(round(freq_mhz * 1e6))
+    sub_text = parse.pulses_to_sub(pulses, freq_hz, presets.sub_name(preset))
+    name = f"sub_{freq_mhz:g}MHz_{preset}_{_stamp()}.sub"
     path = _write(cfg, name, sub_text)
     # Freeze the overhead implied by the chosen effective step (value - raw rxraw
     # step), not cfg.overhead_us: if the user fine-tuned `value` above, this still
@@ -420,7 +428,7 @@ def _save_frame(frame, cap, cfg, label: str) -> Optional[Path]:
     ui.msg(
         "Saved",
         f"{path}\n\n{len(pulses)} pulses, step {float(value):g} us, "
-        f"{cfg.freq_mhz:g} MHz, preset {cfg.preset}\n"
+        f"{freq_mhz:g} MHz, preset {preset}\n"
         f"(source: {label})",
     )
     return path
@@ -510,13 +518,16 @@ def save_frame_interactive(cap, cfg, label: str = "capture", allow_retry: bool =
 
 def cmd_capture(session: Session) -> None:
     cfg = session.cfg
+    last_freq: Optional[float] = None
+    last_preset: Optional[str] = None
     while True:
-        freq = pick_frequency(cfg)
+        freq = pick_frequency(cfg, last_freq)
         if freq is None:
             return
-        preset = pick_preset(cfg)
+        preset = pick_preset(cfg, last_preset)
         if preset is None:
             return
+        last_freq, last_preset = freq, preset
         seconds = ui.ask_float("Capture window in seconds", default=4.0)
         if seconds is None or seconds <= 0:
             return
@@ -528,16 +539,16 @@ def cmd_capture(session: Session) -> None:
         if step is None:
             return
 
-        cfg.freq_mhz = float(freq)
-        cfg.preset = preset
-        config.save(cfg)
-
+        # freq/preset here are one-off, for THIS capture only - not written
+        # back to cfg/Settings (capture()/configure_rx take them as explicit
+        # overrides instead), so a quick capture on a different fob does not
+        # silently become the new Settings default.
         lead = float(getattr(cfg, "press_lead_s", 3.0))
         ui.msg(
             "Get ready",
             f"Press and hold the fob button down for the WHOLE window.\n\n"
             f"Window: {seconds:g} s, {freq:g} MHz, preset {preset}, "
-            f"step {step} us (effective {step + cfg.overhead_for()} us).\n\n"
+            f"step {step} us (effective {step + cfg.overhead_for(preset)} us).\n\n"
             f"After you press OK a {lead:g} s countdown starts. Start pressing "
             f"when it says GO - the recording begins at that exact moment.",
         )
@@ -545,7 +556,8 @@ def cmd_capture(session: Session) -> None:
             cap = _run_with_progress(
                 "Capturing", f"{freq:g} MHz, sampling every {step} us",
                 float(seconds),
-                lambda: capture.capture(session.radio(), cfg, float(seconds), step),
+                lambda: capture.capture(session.radio(), cfg, float(seconds), step,
+                                        freq_mhz=freq, preset=preset),
                 lead_in=lead,
                 cue="PRESS AND HOLD THE FOB BUTTON NOW",
             )
@@ -587,13 +599,16 @@ def cmd_capture_recraw(session: Session) -> None:
     tell real signal from discriminator noise. rxraw (cmd_capture) tends to
     work better there."""
     cfg = session.cfg
+    last_freq: Optional[float] = None
+    last_preset: Optional[str] = None
     while True:
-        freq = pick_frequency(cfg)
+        freq = pick_frequency(cfg, last_freq)
         if freq is None:
             return
-        preset = pick_preset(cfg)
+        preset = pick_preset(cfg, last_preset)
         if preset is None:
             return
+        last_freq, last_preset = freq, preset
         step = ui.ask_int(
             f"rxraw step in us (Enter = {cfg.step_for(preset)})",
             default=cfg.step_for(preset), lo=10, hi=2000,
@@ -604,10 +619,8 @@ def cmd_capture_recraw(session: Session) -> None:
         if attempts is None:
             return
 
-        cfg.freq_mhz = float(freq)
-        cfg.preset = preset
-        config.save(cfg)
-
+        # One-off override for THIS capture only - not written back to cfg/
+        # Settings (same reasoning as cmd_capture).
         warning = ""
         if presets.mod_key(preset) == "FSK":
             warning = (
@@ -623,7 +636,7 @@ def cmd_capture_recraw(session: Session) -> None:
             "Single triggered capture (recraw) - an alternative to the main "
             "rxraw time window.\n\n"
             f"{freq:g} MHz, preset {preset}, step {step} us "
-            f"(effective {step + cfg.overhead_for()} us).\n\n"
+            f"(effective {step + cfg.overhead_for(preset)} us).\n\n"
             "recraw's own trigger has no debounce - a stray noise sample can "
             "still start it, and every attempt rearms it within milliseconds "
             "of the last, far faster than you can react. A countdown runs "
@@ -654,7 +667,7 @@ def cmd_capture_recraw(session: Session) -> None:
         try:
             cap = capture.capture_recraw_with_retry(
                 session.radio(), cfg, max_attempts=attempts, step_us=step,
-                freq_mhz=float(freq), on_attempt=_note,
+                freq_mhz=float(freq), preset=preset, on_attempt=_note,
             )
         except RadioError as exc:
             session.drop()
@@ -725,6 +738,7 @@ def cmd_import_hex(session: Session) -> None:
         seconds=0.0,
         report=parse.capture_report(runs, cfg.buffer_bytes),
         freq_mhz=cfg.freq_mhz,
+        preset=cfg.preset,
     )
     result = save_frame_interactive(cap, cfg, label=f"import {getattr(path, 'name', 'pasted')}",
                                     allow_retry=False)
