@@ -952,7 +952,14 @@ def cmd_calibrate(session: Session) -> None:
             "when it fails to decode later.",
             default=250.0)
         if nominal is None or nominal <= 0:
-            return
+            # Used to silently abort the whole calibration here with no
+            # message at all - confirmed on hardware to look like the tool
+            # just quit for no reason. Fall back to the measured-only
+            # estimate instead (same as answering "No" above), since the
+            # capture itself is still perfectly good.
+            ui.msg("No nominal pulse length",
+                   "Continuing without it - using the measured value only.")
+            nominal = None
         nominal_long = ui.ask_float(
             "Longest pulse of that protocol (us) - optional, 0 to skip",
             "Cross-checks the estimate against a second, independent value "
