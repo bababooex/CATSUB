@@ -202,9 +202,9 @@ different fob.
 
 - [Kara Zajac (.kara)](https://github.com/KaraZajac) for [KAT](https://github.com/KaraZajac/KAT), the protocol analysis this tool exists to feed.
 - [mcore1976](https://github.com/mcore1976) for [cc1101-tool](https://github.com/mcore1976/cc1101-tool), the firmware this tool talks to.
-### PS
+## PS
 
-- Claude often calls this tool as catsub2, ignore it if you are tinkering with the code, I had few testing versions...
+- Claude often calls this tool as catsub2, ignore it if you are tinkering with the code, I had few test versions...
 ## License
 
 [MIT](LICENSE).
