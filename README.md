@@ -194,6 +194,7 @@ different fob.
 - ~~**Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.~~ this is hopefully fixed
 
 ## TO DO
+
 - Fix some ui issues and make it more understandable in some parts
 - ~~Test on android with otg cable to make this device as small as possible!~~ works now via Termux + `termux_usb_bridge.py`, see "Running on Android (Termux)" above
 
@@ -201,7 +202,9 @@ different fob.
 
 - [Kara Zajac (.kara)](https://github.com/KaraZajac) for [KAT](https://github.com/KaraZajac/KAT), the protocol analysis this tool exists to feed.
 - [mcore1976](https://github.com/mcore1976) for [cc1101-tool](https://github.com/mcore1976/cc1101-tool), the firmware this tool talks to.
+### PS
 
+- Claude often calls this tool as catsub2, ignore it if you are tinkering with the code, I had few testing versions...
 ## License
 
 [MIT](LICENSE).
