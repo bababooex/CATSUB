@@ -2088,7 +2088,7 @@ def main(argv: Optional[list] = None) -> int:
                 f"UI backend: {ui.backend()}"
             )
             index = ui.menu("CATSUB - CC1101 <-> KAT", items, body,
-                            default=len(items) - 1)
+                            default=0)
             if index is None or index == len(items) - 1:
                 break
             handler = handlers.get(index)
