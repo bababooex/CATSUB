@@ -20,10 +20,12 @@ import autocal  # noqa: E402
 import capture  # noqa: E402
 import config  # noqa: E402
 import katcli  # noqa: E402
+import liveread  # noqa: E402
 import parse  # noqa: E402
 import presets  # noqa: E402
 import replay  # noqa: E402
 import ui  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 import cli  # noqa: E402
 
@@ -396,6 +398,119 @@ def test_replay():
     check("transmit raises RuntimeError when firmware rejects playraw", raised)
 
 
+def test_liveread():
+    print("liveread:")
+    # 1) StreamFrameExtractor: split across odd nibbles, banners, and silence gap.
+    ex = liveread.StreamFrameExtractor(min_gap_samples=64, min_runs=10)
+    frames = []
+    frames += ex.feed(b"rxraw 50\r\nCC1101 initialized.\r\n")
+    check("extractor ignores banner/echo lines", frames == [], frames)
+
+    # 8 repeats of FF00 (= 16 runs of 8 samples), split across odd-length chunks,
+    # followed by 10 zero bytes (= 80 LOW samples >= min_gap_samples=64).
+    payload = ("FF00" * 8) + ("00" * 10) + "\r\n"
+    frames += ex.feed(payload[:7].encode("ascii"))
+    frames += ex.feed(payload[7:21].encode("ascii"))
+    frames += ex.feed(payload[21:].encode("ascii"))
+    check("extractor emits frame once silence gap crosses threshold",
+          len(frames) == 1 and len(frames[0]) == 15, frames)
+
+    tr, hi, tot = ex.pop_activity()
+    check("extractor tracks activity stats", tr > 0 and hi > 0 and tot > 0, (tr, hi, tot))
+
+    # 2) Short noise blip (< min_runs) is dropped.
+    ex2 = liveread.StreamFrameExtractor(min_gap_samples=32, min_runs=10)
+    blip = ex2.feed(b"FF0000000000\r\n")
+    check("extractor drops short noise blip", blip == [], blip)
+
+    # 3) ActivityWaterfall scoring, top-to-bottom scrolling, and clear.
+    wf = liveread.ActivityWaterfall(width=16, rows=4)
+    idle_lvl = wf.push(0, 0, 1000)
+    sig_lvl = wf.push(80, 500, 1000)
+    check("waterfall scores active signal higher than idle",
+          idle_lvl == 0 and sig_lvl >= 6, (idle_lvl, sig_lvl))
+    rows_after = wf.render_waterfall()
+    check("waterfall puts newest signal at top row and scrolls idle down",
+          len(rows_after) == 4 and "█" in rows_after[0] and "·" in rows_after[1],
+          rows_after[:2])
+    wf.clear()
+    check("waterfall clear resets rows",
+          all(r.strip() == "" for r in wf.render_waterfall()))
+
+    # 3b) Atomic key byte decoder: arrows never leak 'A'/'B' as normal keys.
+    check("decode_key_bytes decodes CSI & SS3 arrows and Enter",
+          liveread._decode_key_bytes(b"\x1b[A\x1b[B\x1bOA\x1bOB\x1b[C\r") == [
+              "UP", "DOWN", "UP", "DOWN", "ENTER"
+          ])
+
+    # 4) DecodeWorker decodes in background + save_live_frame writes .sub + .meta.
+    done_ev = liveread.threading.Event()
+
+    def mock_decode(_path):
+        return [katcli.Decode("MockLive", "raw", 433920000, "sn=1234")], None
+
+    worker = liveread.DecodeWorker(
+        "kat", kat_available=True, decode_fn=mock_decode,
+        on_update=lambda _f: done_ev.set(),
+    )
+    lf = liveread.LiveFrame(
+        seq=1, timestamp="12:00:00", freq_mhz=433.92, preset="OOK270",
+        step_us=50, overhead_us=8.27, runs=[(True, 8), (False, 8)] * 6,
+        duration_ms=5.6,
+    )
+    worker.start()
+    try:
+        worker.submit(lf)
+        done_ev.wait(timeout=2.0)
+    finally:
+        worker.stop()
+    check("decode worker populates decodes",
+          lf.status == "decoded" and len(lf.decodes) == 1 and lf.decodes[0].protocol == "MockLive",
+          (lf.status, lf.decodes))
+
+    with tempfile.TemporaryDirectory() as d:
+        saved = liveread.save_live_frame(lf, Path(d))
+        meta = saved.with_name(saved.name + ".meta")
+        check("save_live_frame writes .sub and .meta",
+              saved.exists() and meta.exists() and "MockLive" in saved.name, saved.name)
+
+    # 5) prepare_emit_next_tx: success + error propagation without touching radio.
+    cfg_live = config.Config(preset="OOK270", rxraw_step_us=50, overhead_us=8.27)
+
+    def mock_emit_ok(src, out):
+        Path(out).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
+        return True, "ok"
+
+    out_text, txp, err = liveread.prepare_emit_next_tx(lf, cfg_live, "kat", emit_fn=mock_emit_ok)
+    check("prepare_emit_next_tx builds TxPlan on success",
+          err is None and out_text is not None and txp is not None and txp.firmware_step_us == 50.0,
+          (err, txp))
+
+    out_text2, txp2, err2 = liveread.prepare_emit_next_tx(
+        lf, cfg_live, "kat", emit_fn=lambda _s, _o: (False, "cannot resend: no encoder")
+    )
+    check("prepare_emit_next_tx returns error when emulation unsupported",
+          out_text2 is None and txp2 is None and "cannot resend" in (err2 or ""), err2)
+
+    # 6) replay.transmit(fast=True, skip_configure=True) skips setmodulation/setrxbw.
+    fast_cmds = []
+
+    class FastRadio:
+        def cmd(self, command, **_kw):
+            fast_cmds.append(command)
+            return "ok"
+
+        def set_frequency(self, freq_mhz, **_kw):
+            fast_cmds.append(f"setmhz {freq_mhz:g}")
+            return "ok"
+
+    replay.transmit(FastRadio(), cfg_live, out_text, plan=txp, fast=True, skip_configure=True)
+    check("fast skip_configure transmit skips setmodulation",
+          not any(c.startswith("setmodulation") for c in fast_cmds)
+          and any(c.startswith("playraw 50") for c in fast_cmds),
+          fast_cmds)
+
+
 def main():
     test_parse()
     test_presets()
@@ -403,6 +518,7 @@ def main():
     test_save_flow()
     test_autocal()
     test_replay()
+    test_liveread()
     print()
     if FAILS:
         print(f"{len(FAILS)} FAILED: {', '.join(FAILS)}")

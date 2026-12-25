@@ -244,7 +244,8 @@ class Radio:
                 time.sleep(_POLL_S)
         return text
 
-    def set_frequency(self, freq_mhz: float, verify: bool = False) -> str:
+    def set_frequency(self, freq_mhz: float, verify: bool = False,
+                      idle: float = 0.15) -> str:
         """Tune the carrier and remember what was asked for.
 
         Always the *last* tuning command: on the cc1101-tool sketch
@@ -254,7 +255,7 @@ class Radio:
         how you ask for 433.92 MHz and get a carrier somewhere else.
         """
         self.freq_sent_mhz = float(freq_mhz)
-        answer = self.cmd(f"setmhz {format_mhz_arg(freq_mhz)}", idle=0.15)
+        answer = self.cmd(f"setmhz {format_mhz_arg(freq_mhz)}", idle=idle)
         if verify:
             actual = self.read_frequency_mhz()
             if actual is not None and abs(actual - freq_mhz) > 0.01:
@@ -375,3 +376,58 @@ class Radio:
         # Drain any trailing bytes so the next command starts on a clean line.
         self._read_bursts(time.monotonic() + 0.12, idle=0.12)
         return chunks
+
+    def start_rxraw(self, step_us: int) -> None:
+        """Flush stale OS input bytes and start continuous `rxraw <step_us>`."""
+        ser = self._port()
+        stale = self._pending(ser)
+        if stale:
+            try:
+                ser.read(stale)
+            except Exception as exc:
+                raise RadioError(f"Read failed on {self.port}: {exc}") from exc
+        self.write(f"rxraw {int(step_us)}")
+
+    def read_rxraw_chunk(self) -> bytes:
+        """Non-blocking read of whatever bytes are currently buffered from `rxraw`."""
+        ser = self._port()
+        pending = self._pending(ser)
+        if not pending:
+            return b""
+        try:
+            return ser.read(pending)
+        except Exception as exc:
+            raise RadioError(f"Read failed on {self.port}: {exc}") from exc
+
+    def stop_rxraw(self, timeout_s: float = 1.8) -> None:
+        """Send a newline to interrupt `rxraw` and wait for 'Stopping the sniffer.'.
+
+        In cc1101-tool, `rxraw` samples a full 1024 B block (~480 ms at step=50)
+        before checking `Serial.available()`, then dumps the block and prints
+        'Stopping the sniffer.'. Waiting for that marker (instead of a short
+        idle timeout that fires during the quiet sampling phase) guarantees
+        the Arduino is cleanly back at the command prompt before any retune or
+        TX command is sent.
+        """
+        ser = self._port()
+        try:
+            ser.write(b"\n")
+            ser.flush()
+        except Exception as exc:
+            raise RadioError(f"Write failed on {self.port}: {exc}") from exc
+
+        deadline = time.monotonic() + max(0.5, float(timeout_s))
+        buf = b""
+        while time.monotonic() < deadline:
+            pending = self._pending(ser)
+            if pending:
+                try:
+                    buf += ser.read(pending)
+                except Exception as exc:
+                    raise RadioError(f"Read failed on {self.port}: {exc}") from exc
+                if b"stopping the sniffer" in buf.lower():
+                    break
+            else:
+                time.sleep(_POLL_S)
+        # Drain any trailing CRLF after the marker.
+        self._read_bursts(time.monotonic() + 0.08, idle=0.05)

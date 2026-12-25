@@ -50,7 +50,8 @@ class Capture:
         return any(any(level for level, _ in frame) for frame in self.frames)
 
 
-def configure_rx(radio, freq_mhz: float, preset_key: str) -> None:
+def configure_rx(radio, freq_mhz: float, preset_key: str,
+                 idle: float = 0.15) -> None:
     """Tune the radio for reception with the given preset.
 
     Order matters: every `set*` command below the frequency reloads the chip
@@ -58,16 +59,19 @@ def configure_rx(radio, freq_mhz: float, preset_key: str) -> None:
     `set_frequency` is also called again right before transmitting).
     """
     preset = presets.preset_spec(preset_key)
-    radio.cmd(f"setmodulation {preset['mod']}", idle=0.15)
+    radio.cmd(f"setmodulation {preset['mod']}", idle=idle)
     if preset["dev_khz"] is not None:
-        radio.cmd(f"setdeviation {preset['dev_khz']:g}", idle=0.15)
+        radio.cmd(f"setdeviation {preset['dev_khz']:g}", idle=idle)
     if preset.get("rxbw_khz"):
-        radio.cmd(f"setrxbw {preset['rxbw_khz']:g}", idle=0.15)
+        radio.cmd(f"setrxbw {preset['rxbw_khz']:g}", idle=idle)
     set_mhz = getattr(radio, "set_frequency", None)
     if callable(set_mhz):
-        set_mhz(freq_mhz)
+        try:
+            set_mhz(freq_mhz, idle=idle)
+        except TypeError:
+            set_mhz(freq_mhz)
     else:  # duck-typed radio in tests
-        radio.cmd(f"setmhz {freq_mhz:g}", idle=0.15)
+        radio.cmd(f"setmhz {freq_mhz:g}", idle=idle)
 
 
 def configure_tx(radio, freq_mhz: float, preset_key: str) -> None:

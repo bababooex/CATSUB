@@ -32,13 +32,14 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 try:  # package import (python -m catsub.cli)
-    from . import autocal, capture, config, parse, presets, replay, ui
+    from . import autocal, capture, config, liveread, parse, presets, replay, ui
     from .serialio import Radio, RadioError
 except ImportError:  # flat import (python catsub/cli.py)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import autocal
     import capture
     import config
+    import liveread
     import parse
     import presets
     import replay
@@ -2033,6 +2034,11 @@ def cmd_settings(session: Session) -> None:
 
 # ----------------------------------- main ------------------------------------
 
+def cmd_live_read(session: Session) -> None:
+    """Launch continuous rxraw Live Read monitor."""
+    liveread.run_live_read(session, on_actions=_decode_and_next)
+
+
 def main(argv: Optional[list] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     cfg = config.load()
@@ -2051,6 +2057,7 @@ def main(argv: Optional[list] = None) -> int:
 
     session = Session(cfg)
     items = [
+        "Live Read",
         "Capture (rxraw) -> .sub",
         "Capture (recraw, single trigger) -> .sub",
         "Import hex dump -> .sub",
@@ -2061,13 +2068,14 @@ def main(argv: Optional[list] = None) -> int:
         "Quit",
     ]
     handlers = {
-        0: cmd_capture,
-        1: cmd_capture_recraw,
-        2: cmd_import_hex,
-        3: cmd_replay,
-        4: cmd_calibrate,
-        5: cmd_decode,
-        6: cmd_settings,
+        0: cmd_live_read,
+        1: cmd_capture,
+        2: cmd_capture_recraw,
+        3: cmd_import_hex,
+        4: cmd_replay,
+        5: cmd_calibrate,
+        6: cmd_decode,
+        7: cmd_settings,
     }
     try:
         while True:

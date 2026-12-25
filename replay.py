@@ -220,26 +220,38 @@ def tx_plan(sub_text: str, cfg, freq_mhz: Optional[float] = None,
 
 def transmit(radio, cfg, sub_text: str, freq_mhz: Optional[float] = None,
              plan: Optional[TxPlan] = None, use_file_freq: bool = True,
-             step_us: Optional[float] = None, on_progress=None) -> TxPlan:
+             step_us: Optional[float] = None, on_progress=None,
+             fast: bool = False, skip_configure: bool = False) -> TxPlan:
     """Upload the plan and fire it once with playraw.
 
     `freq_mhz` overrides the frequency used for the transmission; by default
     the frequency from the .sub file is used. Same for `step_us` and
     `cfg.effective_step_us` - see `tx_plan`.
+
+    `fast=True` trims serial `idle` waits for Live Read push-to-talk switching;
+    `skip_configure=True` skips `setmodulation`/`setdeviation`/`setrxbw` when
+    the caller knows the CC1101 is already tuned to `plan.preset_key`.
     """
     if plan is None:
         plan = tx_plan(sub_text, cfg, freq_mhz, use_file_freq=use_file_freq, step_us=step_us)
-    capture.configure_tx(radio, plan.freq_mhz, plan.preset_key)
+
+    cfg_idle = 0.08 if fast else 0.15
+    flush_idle = 0.10 if fast else 0.15
+    chunk_idle = 0.10
+    play_idle = min(1.0, max(0.25, plan.duration_ms / 1000.0 + 0.25)) if fast else 1.0
+
+    if not skip_configure:
+        capture.configure_rx(radio, plan.freq_mhz, plan.preset_key, idle=cfg_idle)
     # addraw/playraw share the firmware's one fixed-size buffer with rxraw/
     # recraw (see capture.py's module docstring) - without clearing it first,
     # leftover bytes from a previous addraw/playraw can still be in there and
     # get sent along with (or instead of) this upload, audible as extra/wrong
     # transmissions.
-    radio.cmd("flush", idle=0.15)
+    radio.cmd("flush", idle=flush_idle)
 
     total = len(plan.chunks)
     for index, chunk in enumerate(plan.chunks, 1):
-        answer = radio.cmd(f"addraw {chunk}", idle=0.10, timeout=2.0)
+        answer = radio.cmd(f"addraw {chunk}", idle=chunk_idle, timeout=2.0)
         low = answer.lower()
         if "error" in low or "unknown" in low:
             raise RuntimeError(
@@ -253,12 +265,22 @@ def transmit(radio, cfg, sub_text: str, freq_mhz: Optional[float] = None,
     # where the plan says (a late `set*` command in the sketch could move it).
     set_mhz = getattr(radio, "set_frequency", None)
     if callable(set_mhz):
-        set_mhz(plan.freq_mhz)
+        try:
+            set_mhz(plan.freq_mhz, idle=cfg_idle)
+        except TypeError:
+            set_mhz(plan.freq_mhz)
 
     # plan.firmware_step_us (not plan.step_us): the integer raw argument, with the assumed
     # TX overhead already subtracted out so the firmware does not add it a second time.
+    # cc1101-tool's playraw always replays the full 1023-byte buffer and prints
+    # "Replaying RAW data complete." when done - waiting for "complete" in fast mode
+    # returns the instant TX finishes without cutting off mid-transmission.
     fw_arg = max(1, int(round(plan.firmware_step_us)))
-    answer = radio.cmd(f"playraw {fw_arg}", idle=1.0, timeout=10.0)
+    wait_marker = getattr(radio, "cmd_until_marker", None)
+    if fast and callable(wait_marker):
+        answer = wait_marker(f"playraw {fw_arg}", "complete", timeout=10.0)
+    else:
+        answer = radio.cmd(f"playraw {fw_arg}", idle=play_idle, timeout=10.0)
     low = answer.lower()
     if "error" in low or "unknown" in low:
         raise RuntimeError(

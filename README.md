@@ -96,14 +96,15 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 ## User menu
 | Menu option | Purpose |
 |---|---|
-| 0. Capture (rxraw) -> .sub | Default rx raw mode, captures raw data on set modulation and frequency, not limited by buffer size |
-| 1. Capture (recraw, single trigger) -> .sub | Single trigger mode, good for short bursts and slow protocols |
-| 2. Import hex dump -> .sub | Tries to convert existing hex dump from cc1101-tool, needs step, what was used for capture |
-| 3. Replay .sub | Replays .sub files exactly as they were saved (uses json config file with exact capture data, otherwise from settings) |
-| 4. Calibrate timing | Timing calibration (two SDR-free auto modes + manual TE), stored separately for ASK and FSK |
-| 5. Decode with KAT | Allows to decode saved .sub files with KAT, needs path to KAT binary to work |
-| 6. Settings | Global converter settings, more info below |
-| 7. Quit | Same as cancel, exits program |
+| 0. Live Read | Continuous `rxraw` monitor with live KAT decoding, SDR-style activity waterfall, frequency hopping, and push-to-talk `TX next` |
+| 1. Capture (rxraw) -> .sub | Timed `rxraw` capture window on set modulation and frequency, not limited by buffer size |
+| 2. Capture (recraw, single trigger) -> .sub | Single trigger mode, good for short bursts and slow protocols |
+| 3. Import hex dump -> .sub | Tries to convert existing hex dump from cc1101-tool, needs step, what was used for capture |
+| 4. Replay .sub | Replays .sub files exactly as they were saved (uses json config file with exact capture data, otherwise from settings) |
+| 5. Calibrate timing | Timing calibration (two SDR-free auto modes + manual TE), stored separately for ASK and FSK |
+| 6. Decode with KAT | Allows to decode saved .sub files with KAT, needs path to KAT binary to work |
+| 7. Settings | Global converter settings, more info below |
+| 8. Quit | Same as cancel, exits program |
 
 ### Settings
 - Port - allows to set device path / important for android, running in termux (android guide)
@@ -169,35 +170,33 @@ More detailed guide for calibration is in the tool GUI directly.
 Calibration is then fine for many fobs, that have similar timing, for FSK,
 this is often worse with unknown and fast speeds, thus needing recalibration again.
 
-### 3. Capture a signal
+### 3. Live Read (recommended daily workflow)
 
-**Capture (rxraw)** for most fobs, especially fast FSK ones. **Capture (recraw)**
-only for slower/ASK fobs where a single clean trigger is enough (see
-Limitations for why FSK + recraw is a bad combo). You get a countdown, then a
-window to press and hold the button; every frame found is listed, pick the one
-that looks like a clean repetition (the tool suggests one).
+**Live Read** streams `rxraw` continuously, extracts frames on the fly, decodes them
+in a background thread with KAT, and shows a top-to-bottom SDR-style signal activity
+waterfall that adapts to your terminal size (works cleanly in Termux even with the
+on-screen keyboard open).
 
-### 4. Decode with KAT
+Live hotkeys:
+- `Up`/`Down` (or `j`/`k`) - select a captured frame (auto-follows the latest decoded frame).
+- `Enter` / `t` - push-to-talk **TX next** (`kat --emit-next` runs while RX stays live, then switches briefly to TX and back to RX).
+- `b` - cycle the TX button on the fly (`same` / `lock` / `unlock` / `trunk` / `panic`).
+- `e` - open the full **Decode & Next** actions menu for the selected frame (custom button, steps ahead, keep/discard).
+- `f` / `p` - cycle frequency / preset (`ASK` and `FSK` calibrations switch automatically).
+- `h` - toggle frequency hopping (`433.92 <-> 868.35 MHz`, auto-pauses when a signal arrives).
+- `s` / `c` / `d` / `w` / `q` - save selected frame as `.sub` + `.meta`, clear screen/history, toggle denoise, toggle waterfall, quit.
 
-Right after saving, you're offered to decode with KAT - it tells you the
-protocol, serial, counter, button, etc. If KAT has a key/encoder for this
-remote, you can also build the **next** rolling code (`--emit-next`): pick a
-button (lock/unlock/trunk/panic) or keep the captured one, then send it right
-away, keep the file, or discard it.
+### 4. Manual capture, decode & replay
 
-### 5. Replay
-
-**Replay .sub** picks any saved `.sub` (original capture or a generated
-next-code file) and sends it over the same CC1101 - frequency, preset and
-timing all come from the file itself, not from whatever is currently in
-Settings, so replaying an old capture is safe even after reconfiguring for a
-different fob.
+- **Capture (rxraw)** for timed one-off captures (best for fast FSK or inspecting all frames in a window). **Capture (recraw)** only for slower/ASK fobs where a single clean trigger is enough (see Limitations for why FSK + recraw is a bad combo).
+- **Decode with KAT** decodes any saved `.sub` and lets you generate and send the next rolling code (`--emit-next`).
+- **Replay .sub** picks any saved `.sub` (original capture or a generated next-code file) and sends it over the same CC1101 - frequency, preset and timing all come from the file itself, not from whatever is currently in Settings, so replaying an old capture is safe even after reconfiguring for a different fob.
 
 ## Limitations and known bugs
 
 - **Resolution** = rxraw step + overhead. Coarse OOK fobs (pulses >= ~300 us) are fine. Fast FSK auto-fobs (half-bit ~13-65 us, e.g. Kia V3-V7, Ford V1, Honda) are borderline - you have to measure, and they may still not decode. Even once calibrated, their timing carries a real hardware error from the CC1101's FSK discriminator (its group delay is data-pattern dependent, unlike ASK's envelope detector) - slower FSK fobs (e.g. Kia V5) have enough margin in KAT's own decode tolerance to absorb it; faster ones may not, no matter how carefully you calibrate. This tool is not perfect, it is not replacement of some other supported devices by KAT.
 - **`recraw` is not recommended on fast FSK presets**, due to thermal noise, calibration and buffer size. On ASK, GDO0 (the pin it triggers on) rests low without a carrier, so noise rarely trips it. On FSK, GDO0 is an FM discriminator's output with no quiet idle state - it can toggle on thermal noise alone, the same way FM radio hisses between stations - so recraw's trigger can fire before the fob is even pressed. `rxraw` tends to work better there.
-- **Static operation**: it doesn´t run like Hack-RF or RTL-SDR, you need to handle guiding through menu, calibration and exact receiving time yourself
+- **Half-duplex & `rxraw` block gaps**: because `cc1101-tool` samples 1024 B blocks (~480 ms) and then pauses ~150 ms to print hex over UART, a very short single press can occasionally land on a block boundary; holding the button slightly longer (~0.5 s) makes single-press decodes in Live Read much more reliable.
 - **Recording length**: 8192 samples (arduino nano). At a fine step that is ~120 ms - enough for one frame, not for a long sequence.
 - **Frequency**: only CC1101 bands (300-348 / 387-464 / 779-928 MHz).
 - ~~**Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.~~ fixed (strict hex-line filtering + boot banner drain)
@@ -206,7 +205,7 @@ different fob.
 
 - Fix some ui issues and make it more understandable in some parts
 - ~~Autocalibration (in testing), make this as easy to calibrate as possible~~ implemented (loop-rate measurement + KAT decode sweep, no SDR needed)
-- Experimental Live Read mode (continuous `rxraw` monitoring with live KAT decoding and quick frequency/preset switching)
+- ~~Experimental Live Read mode (continuous `rxraw` monitoring with live KAT decoding and quick frequency/preset switching)~~ implemented as **Live Read** (with top-to-bottom waterfall, frequency hopping, and push-to-talk TX next)
 - ~~Test on android with otg cable to make this device as small as possible!~~ works now via Termux + `termux_usb_bridge.py`, see "Running on Android (Termux)" above
 
 ## Thanks
