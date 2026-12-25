@@ -502,6 +502,26 @@ def prepare_emit_next_tx(
     return out_text, plan, None
 
 
+def prepare_replay_tx(
+    frame: LiveFrame,
+    cfg,
+) -> Tuple[Optional[str], Optional[replay.TxPlan], Optional[str]]:
+    """Build a direct replay `TxPlan` from a captured `LiveFrame` (fallback when
+    KAT cannot decode or emulate the next code, e.g. static protocols)."""
+    sub_text = _frame_to_sub(frame)
+    try:
+        plan = replay.tx_plan(
+            sub_text,
+            cfg,
+            step_us=frame.effective_step_us,
+            step_source="tag",
+            overhead_us=frame.overhead_us,
+        )
+    except Exception as exc:
+        return None, None, f"Cannot build replay TX plan: {exc}"
+    return sub_text, plan, None
+
+
 def _decode_key_bytes(data: bytes) -> List[str]:
     """Decode raw stdin bytes into key tokens (handles CSI/SS3 arrows atomically)."""
     keys: List[str] = []
@@ -949,23 +969,33 @@ def run_live_read(
                     status_note = f"TX button set to: {btn_label}"
                     dirty.set()
                 elif k in ("ENTER", "t"):
-                    # Push-to-talk TX next: build next code via KAT while RX stays live;
-                    # only pause RX for the actual half-duplex TX burst.
+                    # Push-to-talk TX: try KAT --emit-next first while RX stays live;
+                    # if KAT cannot handle/emulate the signal (static/unknown/no KAT),
+                    # automatically fall back to direct TX replay and note it in Status.
                     target = _selected_frame()
                     if target is None:
                         status_note = "Nothing captured yet to transmit."
-                    elif not kat_ok:
-                        status_note = "TX next requires KAT (set kat_path in Settings)."
                     else:
                         chosen_btn = _TX_BUTTONS[tx_btn_idx]
                         btn_info = f" [{chosen_btn}]" if chosen_btn else ""
-                        status_note = f"Generating next code for #{target.seq}{btn_info}..."
-                        _render()
-                        out_text, plan, err = prepare_emit_next_tx(
-                            target, cfg, cfg.kat_path, button=chosen_btn
-                        )
+                        tx_mode = "next"
+                        out_text: Optional[str] = None
+                        plan: Optional[replay.TxPlan] = None
+                        err: Optional[str] = None
+
+                        if kat_ok:
+                            status_note = f"TX #{target.seq}{btn_info}: trying KAT emit-next..."
+                            _render()
+                            out_text, plan, err = prepare_emit_next_tx(
+                                target, cfg, cfg.kat_path, button=chosen_btn
+                            )
+                        if not kat_ok or err or plan is None or out_text is None:
+                            tx_mode = "replay"
+                            status_note = f"TX #{target.seq}: KAT fallback -> raw replay..."
+                            _render()
+                            out_text, plan, err = prepare_replay_tx(target, cfg)
+
                         if err or plan is None or out_text is None:
-                            # Emulation failed / unsupported: RX was never stopped!
                             status_note = f"TX #{target.seq} err: {err}"
                         else:
                             t0 = time.monotonic()
@@ -977,11 +1007,17 @@ def run_live_read(
                                 )
                                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                                 proto = target.decodes[0].protocol if target.decodes else plan.preset_key
-                                status_note = (
-                                    f"TX next #{target.seq} ({proto}{btn_info}) sent "
-                                    f"({plan.bytes_total} B, playraw {int(round(plan.firmware_step_us))}) "
-                                    f"in {elapsed_ms:.0f} ms -> RX"
-                                )
+                                if tx_mode == "next":
+                                    status_note = (
+                                        f"TX next #{target.seq} ({proto}{btn_info}) "
+                                        f"({plan.bytes_total} B) in {elapsed_ms:.0f} ms -> RX"
+                                    )
+                                else:
+                                    reason = "KAT fallback" if kat_ok else "no KAT"
+                                    status_note = (
+                                        f"TX replay #{target.seq} ({reason}, {proto}) "
+                                        f"({plan.bytes_total} B) in {elapsed_ms:.0f} ms -> RX"
+                                    )
                             except Exception as exc:
                                 status_note = f"TX failed: {exc}"
                             finally:

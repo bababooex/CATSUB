@@ -492,6 +492,12 @@ def test_liveread():
     check("prepare_emit_next_tx returns error when emulation unsupported",
           out_text2 is None and txp2 is None and "cannot resend" in (err2 or ""), err2)
 
+    rep_text, rep_plan, rep_err = liveread.prepare_replay_tx(lf, cfg_live)
+    check("prepare_replay_tx builds fallback TxPlan",
+          rep_err is None and rep_text is not None and rep_plan is not None
+          and rep_plan.firmware_step_us == 50.0,
+          (rep_err, rep_plan))
+
     # 6) replay.transmit(fast=True, skip_configure=True) skips setmodulation/setrxbw.
     fast_cmds = []
 
