@@ -196,6 +196,7 @@ different fob.
 ## TO DO
 
 - Fix some ui issues and make it more understandable in some parts
+- Autocalibration (in testing), make this as easy to calibrate as possible
 - ~~Test on android with otg cable to make this device as small as possible!~~ works now via Termux + `termux_usb_bridge.py`, see "Running on Android (Termux)" above
 
 ## Thanks
