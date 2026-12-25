@@ -109,8 +109,8 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 ### Settings
 - Port - allows to set device path / important for android, running in termux (android guide)
 - Baud rate - this needs to match baud rate of cc1101-tool, higher speeds are recommended (for me, with 8 MHz external crystal 250000 baud is optimal)
-- Frequency - global frequency configuration, makes this default selected before receiving, you can change it directly before recording too
-- Preset - global preset (modulation) configuration, makes this default selected before receiving, you can change it directly before recording too
+- Frequency - global frequency configuration, makes this default selected before receiving, can be changed before rx too
+- Preset - global preset (modulation) configuration, makes this default selected before receiving, can be changed before rx too
 - rxraw step - sets sampling step, differs by modulation (ASK/FSK)
 - firmware overhead - trimmed value for your board, calibrated via Calibrate timing, differs by modulation (ASK/FSK)
 - TX overhead trim - global recalibration of replay speed, usually does not need change, leave at 0
