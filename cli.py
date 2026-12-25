@@ -1088,7 +1088,7 @@ def _cmd_calibrate_kat_sweep(session: Session) -> None:
             f"{res.error}\n\n"
             f"(Probed {res.probes} timing values on frame {best + 1}.)\n"
             "Check that frequency, preset, and rxraw step are suitable for this fob, "
-            "or run 'Auto: Measure firmware loop rate' first.",
+            "or run Auto: Measure firmware loop rate option first.",
         )
         return
 
