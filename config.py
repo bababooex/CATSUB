@@ -90,8 +90,9 @@ class Config:
     addraw_max_bytes: int = 60
     # RECORDINGBUFFERSIZE of the sketch, in bytes.
     buffer_bytes: int = 1024
-    # A LOW run this long (in samples) separates two transmissions.
-    min_gap_samples: int = 400
+    # A LOW run this long (in samples) separates two transmissions (~50 ms at ~58 us
+    # step, safely above 11-35 ms inter-repeat headers used by CAME/Ansonic/automotive).
+    min_gap_samples: int = 900
     # Countdown shown before rxraw starts, so the fob is already keyed.
     press_lead_s: float = 3.0
     # A pause here (recraw_min_runs guard, recraw_settle_s) was tried and

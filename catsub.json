@@ -19,7 +19,7 @@
   "denoise_min_samples": 2,
   "addraw_max_bytes": 60,
   "buffer_bytes": 1024,
-  "min_gap_samples": 300,
+  "min_gap_samples": 900,
   "press_lead_s": 2.0,
   "ui": "auto",
   "kat_path": "",
