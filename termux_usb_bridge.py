@@ -394,6 +394,7 @@ def run_bridge(usb: LibUsb, handle, bulk_in: int, bulk_out: int, port: int,
 def _relay_one(usb: LibUsb, handle, bulk_in: int, bulk_out: int,
                conn: socket.socket, strip_in=None) -> None:
     stop = threading.Event()
+    conn.settimeout(0.2)
 
     def from_usb() -> None:
         while not stop.is_set():
@@ -418,6 +419,8 @@ def _relay_one(usb: LibUsb, handle, bulk_in: int, bulk_out: int,
         while not stop.is_set():
             try:
                 chunk = conn.recv(4096)
+            except socket.timeout:
+                continue
             except OSError:
                 stop.set()
                 return

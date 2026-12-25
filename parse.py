@@ -396,7 +396,7 @@ def sub_to_pulses(text: str) -> Tuple[int, Optional[str], List[Pulse]]:
                 freq_hz = parsed
         elif line.startswith("Preset:"):
             preset = line[7:].strip() or None
-    pulses = [(value >= 0, abs(value)) for value in raw]
+    pulses = [(value > 0, abs(value)) for value in raw if value != 0]
     return freq_hz, preset, pulses
 
 
@@ -460,10 +460,13 @@ def pulses_to_tx_bytes(pulses: List[Pulse], step_us: float,
     parts: List[str] = []
     append = parts.append
     total_bits = 0
+    carry = 0.0
     for level, dur in pulses:
-        n = int(round(dur / step_us))
+        total = dur + carry
+        n = int(round(total / step_us))
         if n < 1:
             n = 1
+        carry = total - n * step_us
         total_bits += n
         append(("1" if level else "0") * n)
     if not total_bits:
@@ -787,7 +790,7 @@ def denoise_runs(runs: List[Run], min_samples: int = 2) -> List[Run]:
             # (a 250 us half-bit sampled at 150 us) and must be kept, or the
             # capture looks coarser than it is.
             prev_level, prev_count = out[-1]
-            out[-1] = (prev_level, prev_count + runs[index + 1][1])
+            out[-1] = (prev_level, prev_count + count + runs[index + 1][1])
             index += 2  # the spike and its right neighbour were consumed
         else:
             append(runs[index])

@@ -176,8 +176,14 @@ def tx_plan(sub_text: str, cfg, freq_mhz: Optional[float] = None,
     # cfg.tx_overhead_trim_us stays LIVE on purpose (not frozen into the tag): it is the
     # user's manual "nudge until the replay sounds right" TX correction, so a later change
     # must apply to every file, unlike the per-capture overhead above.
-    firmware_step = max(1.0, step - overhead - float(cfg.tx_overhead_trim_us))
-    bits = parse.pulses_to_bits(pulses, step)
+    # The firmware parses playraw's argument with atoi() (whole microseconds), so round
+    # to int here and build the bitstream against the actual effective step that integer
+    # will produce (firmware_step + overhead + tx_trim) instead of letting atoi() silently
+    # truncate a float while the bits were built for the un-truncated value.
+    tx_trim = float(getattr(cfg, "tx_overhead_trim_us", 0.0))
+    firmware_step = max(1, int(round(step - overhead - tx_trim)))
+    actual_step = float(firmware_step) + overhead + tx_trim
+    bits = parse.pulses_to_bits(pulses, actual_step)
     tx_bytes = parse.build_tx_bytes(bits, filler_bytes=1)
     # playraw plays back the SAME fixed-size bigrecordingbuffer[] the firmware uses for
     # rxraw/recraw (RECORDINGBUFFERSIZE, cfg.buffer_bytes) - addraw happily uploads more
@@ -206,9 +212,9 @@ def tx_plan(sub_text: str, cfg, freq_mhz: Optional[float] = None,
         file_freq_hz=file_freq_hz,
         freq_source=source,
         warnings=warnings,
-        step_us=step,
+        step_us=actual_step,
         step_source=step_source if step_us is not None else "settings",
-        firmware_step_us=firmware_step,
+        firmware_step_us=float(firmware_step),
     )
 
 
@@ -249,8 +255,14 @@ def transmit(radio, cfg, sub_text: str, freq_mhz: Optional[float] = None,
     if callable(set_mhz):
         set_mhz(plan.freq_mhz)
 
-    # plan.firmware_step_us (not plan.step_us): the raw argument, with the assumed TX
-    # overhead already subtracted out so the firmware does not add it a second time - see
-    # tx_plan's comment on the two numbers.
-    radio.cmd(f"playraw {plan.firmware_step_us:g}", idle=1.0, timeout=10.0)
+    # plan.firmware_step_us (not plan.step_us): the integer raw argument, with the assumed
+    # TX overhead already subtracted out so the firmware does not add it a second time.
+    fw_arg = max(1, int(round(plan.firmware_step_us)))
+    answer = radio.cmd(f"playraw {fw_arg}", idle=1.0, timeout=10.0)
+    low = answer.lower()
+    if "error" in low or "unknown" in low:
+        raise RuntimeError(
+            "Firmware rejected playraw: "
+            + (answer.strip().splitlines()[-1] if answer.strip() else "no answer")
+        )
     return plan

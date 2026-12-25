@@ -32,10 +32,11 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 try:  # package import (python -m catsub.cli)
-    from . import capture, config, parse, presets, replay, ui
+    from . import autocal, capture, config, parse, presets, replay, ui
     from .serialio import Radio, RadioError
 except ImportError:  # flat import (python catsub/cli.py)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import autocal
     import capture
     import config
     import parse
@@ -856,13 +857,15 @@ def cmd_replay(session: Session) -> None:
                    f"{parse.format_mhz(plan.freq_hz)}.{check}")
 
 
-def _calibration_pool(cap, cfg) -> Optional[tuple]:
-    """Pick a frame to calibrate from and pool it with its peers (frames of the
-    same length, i.e. the same repeated press) for a more reliable quantum
-    estimate than a single frame gives - see estimate_quantum's docstring on
-    why a single frame of a coarse capture can alias onto a 2x harmonic.
+def _calibration_pool(cap, cfg, pool_peers: bool = True) -> Optional[tuple]:
+    """Pick a frame to calibrate from and optionally pool it with its peers
+    (frames of the same length, i.e. the same repeated press) for a more
+    reliable quantum estimate than a single frame gives - see estimate_quantum's
+    docstring on why a single frame of a coarse capture can alias onto a 2x
+    harmonic. Pass pool_peers=False when feeding a decoder (KAT sweep), which
+    needs a single clean frame without gapless concatenation.
     Shared by cmd_calibrate. Shows its own ui.msg and
-    returns None on any failure, else (frame index, pooled runs)."""
+    returns None on any failure, else (frame index, runs)."""
     info = analyse_capture(cap, cfg)
     best = info["suggested"]
     if best is None:
@@ -885,6 +888,8 @@ def _calibration_pool(cap, cfg) -> Optional[tuple]:
     if not runs:
         ui.msg("No signal", "That frame holds no pulses.")
         return None
+    if not pool_peers:
+        return best, runs
     # Measure across the repeats of the same press, not just one frame: a
     # single frame of a coarse capture is ambiguous (a 2x harmonic explains it
     # just as well and would report a healthy step when it is far too big).
@@ -895,7 +900,284 @@ def _calibration_pool(cap, cfg) -> Optional[tuple]:
     return best, pool
 
 
+def _cmd_calibrate_loop_rate(session: Session) -> None:
+    """Auto-calibrate rxraw loop overhead from host wall-clock timing (no fob/SDR)."""
+    cfg = session.cfg
+    step = cfg.step_for()
+    ui.msg(
+        "Auto: Measure firmware loop rate",
+        "Measures the real sampling period of rxraw step_us directly from your PC/phone\n"
+        "clock while the Arduino streams samples - no fob and no SDR needed!\n\n"
+        f"Current preset: {cfg.preset} ({presets.mod_key(cfg.preset)})\n"
+        f"Current rxraw step: {step} us @ {cfg.baud} baud\n"
+        f"Current overhead:   {cfg.overhead_for():g} us\n\n"
+        "This measures the firmware + UART loop overhead and checks whether your\n"
+        "baud rate is keeping up. Use KAT sweep then to trim FSK protocols, if needed.\n",
+    )
+    seconds = ui.ask_float("Measurement duration in seconds", default=4.0)
+    if seconds is None or seconds <= 0:
+        return
+    try:
+        res = _run_with_progress(
+            "Measuring loop rate",
+            f"Streaming rxraw {step} for {seconds:g} s (no need to press anything)...",
+            float(seconds),
+            lambda: autocal.run_loop_rate_calibration(
+                session.radio(), cfg, seconds=float(seconds), step_us=step
+            ),
+            lead_in=0.0,
+        )
+    except RadioError as exc:
+        session.drop()
+        ui.msg("Radio error", str(exc))
+        return
+    if res is None:
+        ui.msg(
+            "Measurement failed",
+            "Not enough hex data arrived during the window to measure the stream rate.\n"
+            "Check the serial connection, baud rate, and that your firmware supports `rxraw`.",
+        )
+        return
+
+    mod = presets.mod_key(cfg.preset)
+    lines = [
+        f"Stream mode:           {res.mode}",
+        f"rxraw step sent:       {res.step_us} us",
+        f"Measured effective:    {res.effective_step_us:.2f} us  "
+        f"({res.bits_per_sec:,.0f} samples/s)",
+        f"Implied loop overhead: {res.overhead_us:.2f} us  "
+        f"(now {cfg.overhead_for():g} us for {mod})",
+    ]
+    if res.mode == "burst":
+        lines += [
+            f"Block structure:       {res.burst_bits:,} samples/block "
+            f"({res.burst_count} full blocks)",
+            f"Timing per block:      ~{res.sample_phase_ms:.1f} ms sampling + "
+            f"~{res.dump_pause_ms:.1f} ms UART dump pause",
+            f"(Average including dump pauses: {res.overall_step_us:.2f} us/sample)",
+        ]
+    else:
+        lines.append(
+            f"Stream linearity R^2:  {res.r_squared:.5f}  "
+            f"({res.total_bits:,} samples over {res.duration_s:.2f} s, {res.points} chunks)"
+        )
+    if res.baud > 0:
+        lines.append(
+            f"UART utilization:      {res.uart_utilization * 100.0:.1f}% "
+            f"({res.bytes_per_sec:,.0f} B/s @ {res.baud} baud)"
+        )
+    if res.uart_saturated and res.mode != "burst":
+        lines += [
+            "",
+            "! WARNING: UART link is near saturation (>= 85%).",
+            "  The serial port is likely throttling `rxraw` - increase baud rate",
+            "  (e.g. 250000 on 16 MHz Arduino) or use a coarser rxraw step.",
+        ]
+    if res.mode == "continuous" and res.r_squared < 0.99:
+        lines += [
+            "",
+            "! Note: stream linearity is low (R^2 < 0.99), possibly due to USB",
+            "  buffering jitter or host load. Try a longer window (e.g. 6-8 s).",
+        ]
+    if res.overhead_us < 0:
+        lines += [
+            "",
+            "! Measured overhead is negative - host/Arduino clock mismatch or stale",
+            "  data. Do not save this value.",
+        ]
+
+    ui.msg("Loop rate result", "\n".join(lines))
+
+    if res.overhead_us < 0:
+        return
+    new_oh = round(res.overhead_us, 2)
+    save_choice = ui.menu(
+        "Save measured overhead?",
+        [
+            f"Save for {mod} ({new_oh:g} us)",
+            f"Save for both ASK and FSK ({new_oh:g} us)",
+            "Do not save",
+        ],
+        f"Measured overhead: {new_oh:g} us (effective {res.step_us + new_oh:g} us)",
+    )
+    if save_choice == 0:
+        cfg.set_overhead(new_oh)
+        config.save(cfg)
+        ui.msg("Saved", f"overhead for {mod} = {cfg.overhead_for():g} us.")
+    elif save_choice == 1:
+        cfg.overhead_us = new_oh
+        cfg.overhead_by_mod["ASK"] = new_oh
+        cfg.overhead_by_mod["FSK"] = new_oh
+        config.save(cfg)
+        ui.msg("Saved", f"overhead for ASK and FSK = {new_oh:g} us.")
+
+
+def _cmd_calibrate_kat_sweep(session: Session) -> None:
+    """Auto-calibrate overhead by sweeping effective_step_us against `kat --decode`."""
+    cfg = session.cfg
+    try:
+        try:
+            from . import katcli
+        except ImportError:
+            import katcli
+    except Exception as exc:
+        ui.msg("KAT not available", f"Cannot import katcli: {exc}")
+        return
+
+    ver = katcli.version(cfg.kat_path)
+    if not ver:
+        ui.msg(
+            "KAT not found",
+            f"KAT sweep requires the kat binary (currently {cfg.kat_path!r}).\n"
+            "Set kat_path in Settings, or use Auto: Measure firmware loop rate option instead.",
+        )
+        return
+
+    ui.msg(
+        "Auto: Calibrate with KAT sweep",
+        "Uses any fob that KAT supports - no SDR and no need to know TE in us.\n\n"
+        "1. Capture a fob signal with rxraw mode.\n"
+        "2. CATSUB sweeps the timing scale across 0.60x - 1.50x and runs decode with KAT.\n"
+        "3. It finds the exact [min, max] window where KAT decodes the signal and\n"
+        "centers your overhead right in the middle of the decoder's tolerance.\n\n"
+        f"Preset: {cfg.preset} | rxraw step: {cfg.step_for()} us | "
+        f"overhead: {cfg.overhead_for():g} us\n"
+        f"KAT: {ver}",
+    )
+
+    seconds = ui.ask_float("Capture window in seconds", default=4.0)
+    if seconds is None or seconds <= 0:
+        return
+    lead = float(getattr(cfg, "press_lead_s", 3.0))
+    try:
+        cap = _run_with_progress(
+            "Calibrating (KAT sweep)",
+            "Press and hold the fob now and keep holding ...",
+            float(seconds),
+            lambda: capture.capture(session.radio(), cfg, float(seconds)),
+            lead_in=lead,
+            cue="PRESS AND HOLD THE FOB BUTTON NOW",
+        )
+    except RadioError as exc:
+        session.drop()
+        ui.msg("Radio error", str(exc))
+        return
+    if cap is None:
+        return
+    if not cap.usable:
+        ui.msg("No signal", "No carrier was captured. Try again with a longer "
+                            "window and check the frequency/preset.")
+        return
+
+    picked = _calibration_pool(cap, cfg, pool_peers=False)
+    if picked is None:
+        return
+    best, pool = picked
+
+    res = autocal.kat_sweep_calibrate(
+        runs=pool,
+        step_us=int(cap.step_us),
+        current_overhead_us=float(cfg.overhead_for()),
+        freq_hz=int(round(cap.freq_mhz * 1e6)) if cap.freq_mhz else cfg.freq_hz,
+        preset_sub_name=presets.sub_name(cap.preset or cfg.preset),
+        kat_path=cfg.kat_path,
+    )
+    if not res.ok:
+        ui.msg(
+            "KAT sweep failed",
+            f"{res.error}\n\n"
+            f"(Probed {res.probes} timing values on frame {best + 1}.)\n"
+            "Check that frequency, preset, and rxraw step are suitable for this fob, "
+            "or run 'Auto: Measure firmware loop rate' first.",
+        )
+        return
+
+    mod = presets.mod_key(cfg.preset)
+    lines = [
+        f"Decoded protocol:      {res.protocol}",
+        f"Frame used:            {best + 1} ({len(pool)} runs, rxraw {res.step_us} us)",
+        f"KAT decode window:     {res.eff_min_us:.2f} us .. {res.eff_max_us:.2f} us "
+        f"(+-{res.margin_pct:.1f}% margin)",
+        f"Optimal effective:     {res.optimal_effective_us:.2f} us",
+        f"Suggested overhead:    {res.optimal_overhead_us:.2f} us  "
+        f"(now {cfg.overhead_for():g} us for {mod})",
+        f"KAT probes run:        {res.probes}",
+    ]
+    if res.clipped_low or res.clipped_high:
+        lines += [
+            "",
+            "! Note: the decode window hit the edge of the search range.",
+            "  Save this overhead and run the sweep once more to center it further.",
+        ]
+    if res.optimal_overhead_us < 0:
+        lines += [
+            "",
+            "! Suggested overhead is negative (effective < rxraw step).",
+            "  The fob's oscillator may run faster than nominal, or the step is off.",
+        ]
+
+    # Check whether the current rxraw step resolution is healthy with the new overhead.
+    plan = parse.calibration_plan(
+        pool, float(res.step_us), max(0.0, res.optimal_overhead_us)
+    )
+    if plan is not None:
+        lines += [
+            "",
+            f"Samples per pulse:     {plan['per_unit']:.2f} (healthy: 5 - 9)",
+        ]
+        if plan["advice"] == "finer":
+            lines.append(
+                f"Tip: capture is a bit coarse - consider lowering rxraw step to "
+                f"~{plan['raw_step_us']} us."
+            )
+        elif plan["advice"] == "coarser":
+            lines.append(
+                f"Tip: capture is finer than needed - rxraw step ~{plan['raw_step_us']} us "
+                "would also work."
+            )
+
+    ui.msg("KAT sweep result", "\n".join(lines))
+
+    new_oh = round(res.optimal_overhead_us, 2)
+    if new_oh >= 0 and ui.confirm(
+        "Save overhead",
+        f"Set overhead for {mod} to {new_oh:g} us?\n"
+        f"(now {cfg.overhead_for():g} us; effective {res.step_us + new_oh:g} us)",
+    ):
+        cfg.set_overhead(new_oh)
+        config.save(cfg)
+        ui.msg("Saved", f"overhead for {mod} = {cfg.overhead_for():g} us.")
+
+
 def cmd_calibrate(session: Session) -> None:
+    """Calibration submenu: two SDR-free auto modes plus manual TE calibration."""
+    cfg = session.cfg
+    items = [
+        "Auto: Measure firmware loop rate (no fob / no SDR)",
+        "Auto: Calibrate with KAT decode sweep (any supported fob, no SDR)",
+        "Manual: Calibrate with known pulse length (TE)",
+        "Back",
+    ]
+    body = (
+        f"Preset: {cfg.preset} ({presets.mod_key(cfg.preset)}) | "
+        f"rxraw step: {cfg.step_for()} us | "
+        f"overhead: {cfg.overhead_for():g} us | "
+        f"baud: {cfg.baud}\n\n"
+        "Frequency for calibration is set from settings, it does not allow change on the go.\n"
+        "Tip: run Measure firmware loop rate option first (takes 4 s, needs no fob), "
+        "then optionally refine exact protocol with KAT decode sweep.\n"
+        "Manual calibration is older and not very precise, so not recommended."
+    )
+    choice = ui.menu("Calibrate timing", items, body)
+    if choice == 0:
+        _cmd_calibrate_loop_rate(session)
+    elif choice == 1:
+        _cmd_calibrate_kat_sweep(session)
+    elif choice == 2:
+        _cmd_calibrate_manual(session)
+
+
+def _cmd_calibrate_manual(session: Session) -> None:
     """Work out whether the rxraw step is right for the protocol on the fob."""
     cfg = session.cfg
     ui.msg(
@@ -1156,12 +1438,12 @@ def cmd_calibrate(session: Session) -> None:
     if (overhead_suggestion is not None and overhead_suggestion >= 0
             and abs(overhead_suggestion - cfg.overhead_for()) > 0.1
             and ui.confirm("Save overhead",
-                           f"Set firmware overhead for {cfg.preset} to "
+                           f"Set firmware overhead for {presets.mod_key(cfg.preset)} to "
                            f"{overhead_suggestion:.2f} us?\n"
                            f"(now {cfg.overhead_for():g} us)")):
         cfg.set_overhead(round(overhead_suggestion, 2))
         config.save(cfg)
-        ui.msg("Saved", f"overhead for {cfg.preset} = {cfg.overhead_for():g} us.\n\n"
+        ui.msg("Saved", f"overhead for {presets.mod_key(cfg.preset)} = {cfg.overhead_for():g} us.\n\n"
                         "Capture a fob again and run Decode to confirm KAT "
                         "still reads it.")
 
@@ -1320,21 +1602,9 @@ def _decode_and_next(session: Session, path: Path) -> None:
                 leftover.unlink()
             except OSError:
                 pass
-    # Tag the generated .sub with the SOURCE capture's own step (same protocol/timing),
-    # falling back to the current effective step if the source had no tag - so a kept copy
-    # replays at the right resolution later, the same as any other saved .sub (see
-    # _write_tx_meta/_read_tx_meta), instead of silently falling back to whatever is in
-    # Settings at replay time.
     src_meta = _read_tx_meta(path)
     src_step = src_meta[0] if src_meta else None
     src_overhead = src_meta[1] if src_meta else None
-    # Propagate the source's (step, overhead) pair so the emitted code replays at the same
-    # resolution; fall back to the current config pair when the source had no tag.
-    _write_tx_meta(
-        out,
-        src_step if src_step is not None else cfg.effective_step_us,
-        src_overhead if src_overhead is not None else cfg.overhead_for(),
-    )
     # A rolling code is single-use: an unsent _next.sub left lying around is a code the car
     # has never seen but you may never send either, so don't keep it unless asked. (Note: the
     # source .sub can still generate a fresh next code later regardless of this one's fate.)
@@ -1352,6 +1622,14 @@ def _decode_and_next(session: Session, path: Path) -> None:
             pass
         return
     if choice == 1:
+        # Tag the kept copy with the SOURCE capture's (step, overhead) pair so it replays
+        # at the right resolution later (only written when keeping the file so Discard /
+        # one-time Send now do not leave orphan .meta sidecars on disk).
+        _write_tx_meta(
+            out,
+            src_step if src_step is not None else cfg.effective_step_us,
+            src_overhead if src_overhead is not None else cfg.overhead_for(),
+        )
         ui.msg("Saved", f"{out}\n\nLoad it in KAT (:load), send it from Replay .sub here, or "
                         "use another radio.")
         return
@@ -1605,7 +1883,7 @@ def _settings_rows(cfg) -> List[str]:
         f"Preset: {cfg.preset}",
         f"rxraw step ({presets.mod_key(cfg.preset)}): {cfg.step_for()} us (effective "
         f"{cfg.step_for() + cfg.overhead_for():g} us)",
-        f"Firmware overhead ({cfg.preset}): {cfg.overhead_for():g} us",
+        f"Firmware overhead ({presets.mod_key(cfg.preset)}): {cfg.overhead_for():g} us",
         f"TX overhead trim: {cfg.tx_overhead_trim_us:g} us (playraw only)",
         f"Buffer: {cfg.buffer_bytes} bytes / max {cfg.addraw_max_bytes} bytes per addraw",
         f"Frame gap: {getattr(cfg, 'min_gap_samples', 400)} samples",
@@ -1657,16 +1935,11 @@ def cmd_settings(session: Session) -> None:
             if value:
                 cfg.set_step(value)
         elif index == 5:
-            # ask_float, not ask_int: a calibrated overhead is rarely a whole
-            # number (e.g. 6.43 us) and used to get silently rounded here.
-            # ask_float has no lo/hi (unlike ask_int), so check the range here.
-            # Stored per preset (cfg.overhead_for/set_overhead): mostly the
-            # CC1101's own demodulator group delay, which depends on that
-            # preset's deviation/RXBW, not a single firmware constant.
+            # Stored per modulation (ASK/FSK), matching rxraw_step_by_mod.
             value = ui.ask_float(
-                f"Firmware overhead for {cfg.preset} in us",
-                "Calibrated separately for each preset - switching preset "
-                "above switches which value this edits.",
+                f"Firmware overhead for {presets.mod_key(cfg.preset)} in us",
+                "Calibrated separately for ASK and FSK - switching preset above "
+                "only switches which value this edits when it crosses modulations.",
                 default=cfg.overhead_for(),
             )
             if value is not None and 0 <= value <= 200:

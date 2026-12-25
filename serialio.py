@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 _POLL_S = 0.004          # granularity of the quiet-port detector
 _MHZ_IN_ANSWER_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(mhz|khz|hz)?", re.IGNORECASE)
@@ -89,14 +89,21 @@ class Radio:
         # a session sometimes lands on ~11 samples" bug). Wait for the sketch's
         # own one-time banner ("cc1101 initialized. Connection OK", or the wiring-
         # error variant) instead of guessing a delay.
-        if not self._wait_for_boot_banner(5.0):
-            self._drain(0.25)  # older/modified firmware without that banner
+        banner = self._wait_for_boot_banner(5.0)
+        if banner == "error":
+            self.close()
+            raise RadioError(
+                "Arduino reported CC1101 'Connection Error' on boot - "
+                "check SPI wiring and 3.3 V power to the CC1101 module."
+            )
+        # Drain any trailing lines of the boot banner (or settle older firmware
+        # without a banner) so nothing leaks into the first command's reply.
+        self._drain(0.25)
         return self
 
-    def _wait_for_boot_banner(self, timeout: float) -> bool:
-        """True once "connection ok"/"connection error" (cc1101-tool's post-init
-        banner, see open()) has been seen, False on timeout (caller falls back
-        to a fixed drain)."""
+    def _wait_for_boot_banner(self, timeout: float) -> Optional[str]:
+        """Return 'ok' or 'error' once cc1101-tool's post-init banner has been
+        seen, or None on timeout."""
         ser = self._port()
         deadline = time.monotonic() + timeout
         buf = b""
@@ -105,11 +112,13 @@ class Radio:
             if pending:
                 buf += ser.read(pending)
                 low = buf.lower()
-                if b"connection ok" in low or b"connection error" in low:
-                    return True
+                if b"connection error" in low:
+                    return "error"
+                if b"connection ok" in low:
+                    return "ok"
             else:
                 time.sleep(_POLL_S)
-        return False
+        return None
 
     def close(self) -> None:
         if self._ser is not None:
@@ -297,6 +306,13 @@ class Radio:
         the moment the recording really begins, so it is what the UI must use
         to tell the user "now hold the button".
         """
+        ser = self._port()
+        stale = self._pending(ser)
+        if stale:
+            try:
+                ser.read(stale)
+            except Exception as exc:
+                raise RadioError(f"Read failed on {self.port}: {exc}") from exc
         window = max(0.1, float(seconds))
         self.write(f"rxraw {int(step_us)}")
         start = time.monotonic()
@@ -310,3 +326,52 @@ class Radio:
         # Let the tail of the last line arrive.
         tail = self._read_bursts(time.monotonic() + 0.12, idle=0.12)
         return (data + tail).decode("utf-8", "replace")
+
+    def read_rxraw_timed(
+        self, step_us: int, seconds: float,
+        on_start: Optional[callable] = None,
+    ) -> List[Tuple[float, bytes]]:
+        """Run `rxraw <step_us>` for `seconds` and return `(elapsed_s, chunk)` pairs.
+
+        Used by auto-calibration to measure the firmware's real sampling period
+        directly from wall-clock arrival times of the hex stream (no fob or SDR
+        needed). Drains stale bytes before starting and drains the short tail
+        afterwards so the port stays clean for the next command.
+        """
+        ser = self._port()
+        stale = self._pending(ser)
+        if stale:
+            try:
+                ser.read(stale)
+            except Exception as exc:
+                raise RadioError(f"Read failed on {self.port}: {exc}") from exc
+
+        window = max(0.5, float(seconds))
+        self.write(f"rxraw {int(step_us)}")
+        start = time.monotonic()
+        if on_start is not None:
+            try:
+                on_start(start)
+            except Exception:
+                pass
+
+        chunks: List[Tuple[float, bytes]] = []
+        deadline = start + window
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            pending = self._pending(ser)
+            if pending:
+                try:
+                    data = ser.read(pending)
+                except Exception as exc:
+                    raise RadioError(f"Read failed on {self.port}: {exc}") from exc
+                if data:
+                    chunks.append((time.monotonic() - start, data))
+            else:
+                time.sleep(_POLL_S)
+
+        # Drain any trailing bytes so the next command starts on a clean line.
+        self._read_bursts(time.monotonic() + 0.12, idle=0.12)
+        return chunks

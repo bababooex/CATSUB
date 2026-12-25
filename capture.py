@@ -19,6 +19,7 @@ Two things this module guarantees for the UI:
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
@@ -76,14 +77,21 @@ def configure_tx(radio, freq_mhz: float, preset_key: str) -> None:
 
 # Lines the firmware echoes back that are not sample data.
 _ECHO_HINTS = ("rxraw", "showraw", "complete", "ok", "error", "unknown")
+# A real hex dump line contains only hex digits and separators (spaces/commas/
+# colons/dashes) - never English status words or boot banners like
+# "CC1101 initialized." whose embedded hex-letter substrings ("CC1101", "ed")
+# would otherwise be parsed as ~20 fake samples / ~11 runs.
+_HEX_LINE_RE = re.compile(r"^[0-9A-Fa-f\s,:-]+$")
+_HAS_HEX_BYTE_RE = re.compile(r"[0-9A-Fa-f]{2}")
 
 
 def hex_payload(text: str) -> str:
     """Keep only the hex sample lines of an rxraw/showraw answer.
 
     The first lines of the answer echo the command (`rxraw 70`) and the firmware
-    prints status words; those contain characters that are valid hex digits
-    (`70`, `ee`, `c0`), so they must be dropped before decoding.
+    prints status words or boot banners; those contain characters that are valid
+    hex digits (`70`, `ee`, `c0`, `CC1101`), so any line with non-hex letters or
+    status hints must be dropped before decoding.
     """
     kept: List[str] = []
     append = kept.append
@@ -91,8 +99,8 @@ def hex_payload(text: str) -> str:
         line = raw_line.strip().strip(">").strip()
         if not line:
             continue
-        # any(map(low.__contains__, hints)) is ~1.5x faster than the genexpr
-        # version and 6x faster than a case-insensitive regex alternation.
+        if not _HEX_LINE_RE.match(line) or not _HAS_HEX_BYTE_RE.search(line):
+            continue
         if any(map(line.lower().__contains__, _ECHO_HINTS)):
             continue
         append(line)

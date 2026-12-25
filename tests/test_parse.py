@@ -16,9 +16,13 @@ for _p in (ROOT, PKG):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import autocal  # noqa: E402
+import capture  # noqa: E402
 import config  # noqa: E402
+import katcli  # noqa: E402
 import parse  # noqa: E402
 import presets  # noqa: E402
+import replay  # noqa: E402
 import ui  # noqa: E402
 
 import cli  # noqa: E402
@@ -71,6 +75,25 @@ def test_parse():
     check("resolution_advice silent on a clean capture",
           parse.resolution_advice({"runs": 40, "min_run_samples": 8, "saturated": False}) is None)
 
+    denoised = parse.denoise_runs([(True, 5), (False, 1), (True, 4)], min_samples=2)
+    check("denoise_runs preserves total pulse duration", denoised == [(True, 10)], denoised)
+
+    _, _, nonzero = parse.sub_to_pulses("Frequency: 433920000\nRAW_Data: 400 0 -400\n")
+    check("sub_to_pulses ignores zero entries",
+          nonzero == [(True, 400), (False, 400)], nonzero)
+
+    banner_text = (
+        "CC1101 initialized.\n"
+        "Recording raw data...\n"
+        "Frequency: 433.92\n"
+        "FF00 AA55\n"
+        "---\n"
+        "00, FF\n"
+    )
+    cleaned = capture.hex_payload(banner_text)
+    check("hex_payload drops banners/status text and keeps hex lines",
+          cleaned == "FF00 AA55\n00, FF", cleaned)
+
 
 # --------------------------------- presets -----------------------------------
 
@@ -107,6 +130,21 @@ def test_config():
         check("step_for(preset) reads another preset's modulation without switching",
               cfg.step_for("OOK650") == 55, cfg.step_for("OOK650"))
 
+        cfg.preset = "OOK270"
+        cfg.set_overhead(8.25)
+        check("overhead is shared across ASK presets (OOK270 -> OOK650)",
+              cfg.overhead_for("OOK650") == 8.25, cfg.overhead_for("OOK650"))
+        check("FSK overhead is unaffected by ASK calibration",
+              cfg.overhead_for("FM476") == 9.0, cfg.overhead_for("FM476"))
+
+        p2 = os.path.join(d, "legacy.json")
+        with open(p2, "w", encoding="utf-8") as f:
+            f.write('{"overhead_us": 0, "overhead_by_preset": {"OOK270": 8.5, "FM476": 11.0}}')
+        cfg2 = config.load(p2)
+        check("legacy overhead_by_preset migrates to ASK/FSK",
+              cfg2.overhead_for("OOK650") == 8.5 and cfg2.overhead_for("FM238") == 11.0,
+              cfg2.overhead_by_mod)
+
 
 # ------------------------- save flow (the old dead end) ----------------------
 
@@ -120,6 +158,7 @@ class FakeCap:
         self.seconds = 2.0
         self.hex_text = "FF00" * 8
         self.freq_mhz = 433.92
+        self.preset = ""
         self.report = parse.capture_report(self.runs, 1024)
 
     @property
@@ -222,11 +261,148 @@ def test_save_flow():
               sum(1 for m in log if m[0] == "menu") >= 2 or (res and res[0] == "saved"), res)
 
 
+def test_autocal():
+    print("autocal:")
+    # 1) Loop-rate measurement: simulate rxraw 50 with true effective step = 62.5 us
+    #    (16,000 samples/s = 4,000 hex chars/s; 200 hex chars per 0.05 s chunk).
+    chunks = [(0.02, b"rxraw 50\r\nok\r\n")]
+    for i in range(1, 61):  # 0.05 s .. 3.00 s
+        t = i * 0.05
+        chunks.append((t, b"AA" * 100 + b"\r\n"))
+    res = autocal.measure_loop_rate(chunks, step_us=50, baud=250000)
+    check("loop rate returns a result", res is not None, res)
+    if res is not None:
+        check("loop rate measures effective step (~62.5 us)",
+              abs(res.effective_step_us - 62.5) < 0.2, res.effective_step_us)
+        check("loop rate measures overhead (~12.5 us)",
+              abs(res.overhead_us - 12.5) < 0.2, res.overhead_us)
+        check("loop rate R^2 is near 1.0", res.r_squared > 0.999, res.r_squared)
+        check("loop rate not saturated at 250000 baud", not res.uart_saturated, res.uart_utilization)
+
+    # 2) Same byte rate (~4040 B/s) at 38400 baud (~3840 B/s max) flags saturation.
+    sat = autocal.measure_loop_rate(chunks, step_us=50, baud=38400)
+    check("loop rate flags UART saturation at low baud",
+          sat is not None and sat.uart_saturated, sat)
+
+    # 3) Burst / block-dump mode (cc1101-tool style): 8192 samples (2048 hex chars)
+    #    recorded in 0.480 s (58.59 us/sample), then dumped over UART in 0.150 s
+    #    (overall average ~76.9 us/sample). Must recover ~58.59 us, NOT 76.9 us.
+    burst_chunks = [(0.01, b"rxraw 50\r\n")]
+    t = 0.01
+    for _ in range(5):
+        t += 0.480  # quiet sampling phase (8192 samples @ 58.59 us)
+        # 16 chunks over 0.150 s (128 hex chars each = 2048 hex chars = 8192 bits)
+        for j in range(16):
+            burst_chunks.append((t + j * 0.010, b"A" * 128 + b"\r\n"))
+        t += 15 * 0.010
+    bres = autocal.measure_loop_rate(burst_chunks, step_us=50, baud=250000)
+    check("burst mode detected", bres is not None and bres.mode == "burst", bres)
+    if bres is not None:
+        check("burst mode recovers sampling step (~58.6 us, ignoring dump pause)",
+              abs(bres.effective_step_us - 58.59) < 0.5, bres.effective_step_us)
+        check("burst mode reports dump pause (~150 ms)",
+              abs(bres.dump_pause_ms - 150.0) < 5.0, bres.dump_pause_ms)
+
+    # 4) Too little data returns None.
+    check("loop rate returns None on empty stream",
+          autocal.measure_loop_rate([], step_us=50) is None)
+
+    # 4) 2-pass KAT sweep: 8-sample runs, mock decoder accepts 350..450 us pulses
+    #    -> true effective step window is [43.75, 56.25] us, midpoint = 50.0 us.
+    #    Start intentionally off (step=40, current_overhead=25 -> center=65 us).
+    runs = [(True, 8), (False, 8)] * 10
+
+    def mock_decode(path):
+        text = open(path, encoding="utf-8").read()
+        _, _, pulses = parse.sub_to_pulses(text)
+        dur = pulses[0][1]
+        if 350 <= dur <= 450:
+            return [katcli.Decode("MockProto", "raw", 433920000, "ok")], None
+        return [], None
+
+    sw = autocal.kat_sweep_calibrate(
+        runs=runs,
+        step_us=40,
+        current_overhead_us=25.0,
+        freq_hz=433_920_000,
+        preset_sub_name="FuriHalSubGhzPresetOok650Async",
+        decode_fn=mock_decode,
+    )
+    check("kat sweep succeeds", sw.ok and sw.protocol == "MockProto", sw)
+    check("kat sweep centers optimal effective step (~50.0 us)",
+          abs(sw.optimal_effective_us - 50.0) < 0.6, sw.optimal_effective_us)
+    check("kat sweep recovers optimal overhead (~10.0 us)",
+          abs(sw.optimal_overhead_us - 10.0) < 0.6, sw.optimal_overhead_us)
+    check("kat sweep computes margin (~12.5%)",
+          10.0 <= sw.margin_pct <= 15.0, sw.margin_pct)
+
+    # 5) KAT sweep failure and fatal error propagation.
+    no_dec = autocal.kat_sweep_calibrate(
+        runs=runs, step_us=40, current_overhead_us=0.0,
+        freq_hz=433_920_000, preset_sub_name="FuriHalSubGhzPresetOok650Async",
+        decode_fn=lambda _p: ([], None),
+    )
+    check("kat sweep reports failure when nothing decodes", not no_dec.ok and bool(no_dec.error))
+
+    err_dec = autocal.kat_sweep_calibrate(
+        runs=runs, step_us=40, current_overhead_us=0.0,
+        freq_hz=433_920_000, preset_sub_name="FuriHalSubGhzPresetOok650Async",
+        decode_fn=lambda _p: ([], "KAT binary not found"),
+    )
+    check("kat sweep stops on fatal KAT error",
+          not err_dec.ok and err_dec.probes == 1 and "not found" in (err_dec.error or ""))
+
+
+def test_replay():
+    print("replay:")
+    pulses = [(True, 400), (False, 400)] * 5
+    sub = parse.pulses_to_sub(pulses, 433_920_000, "FuriHalSubGhzPresetOok270Async")
+    cfg = config.Config(preset="OOK270", rxraw_step_us=50, overhead_us=8.27, tx_overhead_trim_us=0.73)
+    # step = 58.27, overhead = 8.27, tx_trim = 0.73 -> raw = 49.27 -> rounds to 49
+    # actual_step = 49 + 8.27 + 0.73 = 58.0
+    plan = replay.tx_plan(sub, cfg)
+    check("tx_plan rounds firmware_step_us to integer",
+          plan.firmware_step_us == 49.0, plan.firmware_step_us)
+    check("tx_plan aligns effective step_us with rounded integer",
+          abs(plan.step_us - 58.0) < 1e-6, plan.step_us)
+
+    # Verify transmit() sends integer playraw and checks for firmware errors.
+    sent = []
+
+    class FakeRadio:
+        def __init__(self, fail_playraw=False):
+            self.fail_playraw = fail_playraw
+
+        def cmd(self, command, **_kw):
+            sent.append(command)
+            if self.fail_playraw and command.startswith("playraw"):
+                return "error: bad argument"
+            return "ok"
+
+        def set_frequency(self, freq_mhz):
+            sent.append(f"setmhz {freq_mhz:g}")
+            return "ok"
+
+    replay.transmit(FakeRadio(), cfg, sub, plan=plan)
+    playraw_cmds = [c for c in sent if c.startswith("playraw")]
+    check("transmit sends integer playraw argument",
+          playraw_cmds == ["playraw 49"], playraw_cmds)
+
+    raised = False
+    try:
+        replay.transmit(FakeRadio(fail_playraw=True), cfg, sub, plan=plan)
+    except RuntimeError as exc:
+        raised = "playraw" in str(exc).lower()
+    check("transmit raises RuntimeError when firmware rejects playraw", raised)
+
+
 def main():
     test_parse()
     test_presets()
     test_config()
     test_save_flow()
+    test_autocal()
+    test_replay()
     print()
     if FAILS:
         print(f"{len(FAILS)} FAILED: {', '.join(FAILS)}")

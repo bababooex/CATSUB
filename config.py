@@ -65,15 +65,13 @@ class Config:
     # below, the same value rxraw/recraw would use - one step setting instead
     # of two that could silently drift apart.
     overhead_us: float = 12.0
-    # Per-preset calibrated overhead, keyed by preset name (e.g. "FM476"),
-    # overriding overhead_us for a preset once it has been calibrated (see
-    # overhead_for/set_overhead below). Most of overhead_us is not firmware
-    # loop time at all but the CC1101's own demodulator group delay, which
-    # depends on that preset's deviation/RXBW - so a value calibrated on one
-    # ASK preset does not carry over to an FSK one (or to a different-RXBW
-    # preset of the same modulation). overhead_us remains the fallback for
-    # any preset that has not been calibrated yet.
-    overhead_by_preset: Dict[str, float] = field(default_factory=dict)
+    # Per-modulation calibrated overhead, keyed "ASK" or "FSK" (see presets.mod_key),
+    # overriding overhead_us once a modulation has been calibrated (see
+    # overhead_for/set_overhead below). Matches rxraw_step_by_mod so switching
+    # between OOK650/OOK270/OOK101 or FM476/FM238/FM12K does not require
+    # recalibrating every preset individually. overhead_us remains the fallback
+    # for a modulation that has not been calibrated yet.
+    overhead_by_mod: Dict[str, float] = field(default_factory=dict)
     # Manual fine-tune added on top of the calibrated overhead for playraw only (see
     # replay.tx_plan) - the TX overhead is only an estimate (reusing rxraw's calibrated
     # overhead), and the two can differ for real hardware reasons (digitalWrite vs
@@ -110,14 +108,14 @@ class Config:
     work_dir: str = str(Path.home() / "catsub-captures")
 
     def overhead_for(self, preset: Optional[str] = None) -> float:
-        """Calibrated overhead for `preset` (default: the current preset),
-        falling back to overhead_us for one that has not been calibrated."""
-        return self.overhead_by_preset.get(
-            preset if preset is not None else self.preset, self.overhead_us)
+        """Calibrated overhead for `preset`'s modulation (default: the current
+        preset), falling back to overhead_us when not yet calibrated."""
+        return self.overhead_by_mod.get(
+            presets.mod_key(preset if preset is not None else self.preset), self.overhead_us)
 
     def set_overhead(self, value: float, preset: Optional[str] = None) -> None:
-        """Store a calibrated overhead for `preset` (default: the current one)."""
-        self.overhead_by_preset[preset if preset is not None else self.preset] = float(value)
+        """Store a calibrated overhead for `preset`'s modulation (ASK or FSK)."""
+        self.overhead_by_mod[presets.mod_key(preset if preset is not None else self.preset)] = float(value)
 
     def step_for(self, preset: Optional[str] = None) -> int:
         """Calibrated rxraw step for `preset`'s modulation (default: the current preset),
@@ -131,8 +129,8 @@ class Config:
 
     @property
     def effective_step_us(self) -> float:
-        """Step the samples really represent: this preset's modulation rxraw step (see
-        step_for) plus this preset's calibrated overhead (see overhead_for)."""
+        """Step the samples really represent: this modulation's rxraw step (see
+        step_for) plus its calibrated overhead (see overhead_for)."""
         return float(self.step_for() + self.overhead_for())
 
     @property
@@ -162,6 +160,27 @@ def load(path: Optional[Path] = None) -> Config:
     for old, new in LEGACY_KEYS.items():
         if old in data and new not in data:
             data[new] = data[old]
+
+    # Migrate legacy per-preset overhead_by_preset -> per-modulation overhead_by_mod.
+    if "overhead_by_preset" in data and isinstance(data["overhead_by_preset"], dict):
+        migrated: Dict[str, float] = {}
+        for pkey, pval in data["overhead_by_preset"].items():
+            try:
+                fval = float(pval)
+            except (TypeError, ValueError):
+                continue
+            mkey = presets.mod_key(str(pkey))
+            # Prefer a non-zero calibrated entry if multiple presets share a modulation.
+            if mkey not in migrated or (migrated[mkey] == 0.0 and fval != 0.0):
+                migrated[mkey] = fval
+        if migrated:
+            existing = data.get("overhead_by_mod")
+            if isinstance(existing, dict):
+                merged = dict(migrated)
+                merged.update(existing)
+                data["overhead_by_mod"] = merged
+            else:
+                data["overhead_by_mod"] = migrated
 
     for key, value in data.items():
         if key not in KNOWN_KEYS:
