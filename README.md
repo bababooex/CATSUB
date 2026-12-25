@@ -100,7 +100,7 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 | 1. Capture (recraw, single trigger) -> .sub | Single trigger mode, good for short bursts and slow protocols |
 | 2. Import hex dump -> .sub | Tries to convert existing hex dump from cc1101-tool, needs step, what was used for capture |
 | 3. Replay .sub | Replays .sub files exactly as they were saved (uses json config file with exact capture data, otherwise from settings) |
-| 4. Calibrate timing | Timing calibration, recommended for automotive protocols, differs on ASK and FSK and per protocol |
+| 4. Calibrate timing | Timing calibration (two SDR-free auto modes + manual TE), stored separately for ASK and FSK |
 | 5. Decode with KAT | Allows to decode saved .sub files with KAT, needs path to KAT binary to work |
 | 6. Settings | Global converter settings, more info below |
 | 7. Quit | Same as cancel, exits program |
@@ -111,7 +111,7 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 - Frequency - global frequency configuration, makes this default selected before receiving, you can change it directly before recording too
 - Preset - global preset (modulation) configuration, makes this default selected before receiving, you can change it directly before recording too
 - rxraw step - sets sampling step, differs by modulation (ASK/FSK)
-- firmware overhead - different trimmed value for every board, calibrated via calibration option in menu, differs by preset
+- firmware overhead - trimmed value for your board, calibrated via Calibrate timing, differs by modulation (ASK/FSK)
 - TX overhead trim - global recalibration of replay speed, usually does not need change, leave at 0
 - Buffer - size for recraw buffer, default for arduino nano
 - Frame gap - selects gap between frames, leave also at default, only required for more precision
@@ -139,21 +139,30 @@ Open **Settings** and set at least:
 
 I highly recommend calibration first, if you plan to capture automotive protocols.
 Otherwise, you may never get a successful decode at all. For slower static
-protocols, like Princeton etc., calibration is not needed. This is done
-separately for ASK and FSK, with overhead measured for each preset.
+protocols, like Princeton etc., calibration is not needed. Both `rxraw step` and
+`firmware overhead` are stored **separately for ASK and FSK**, so switching between
+presets of the same modulation (e.g. `OOK270` <-> `OOK650` or `FM476` <-> `FM238`)
+does not require recalibrating.
 
 Default configuration is 0 overhead and 50 us step for both ASK and FSK.
 
-Run **Calibrate timing**, press and hold the fob during the countdown + recording
-window, and it tells you whether the current step is too fine, too coarse, or
-fine as-is. When it asks for the known pulse length, enter the real TE of the
-signal you're calibrating against if you know it - a protocol's documented TE is
-not always the same as what a specific fob/preset actually transmits, and a
-wrong number can miscalibrate without looking wrong.
+**Calibrate timing** offers three modes (no HackRF/RTL-SDR required):
+1. **Auto: Measure firmware loop rate (no fob / no SDR)** - streams `rxraw` for a
+   few seconds in silence, measures your board's real sampling period from the host
+   clock (automatically separating UART dump pauses), and checks UART utilization.
+   Great as a quick first step and hardware sanity check.
+2. **Auto: Calibrate with KAT decode sweep (recommended)** - uses any fob that KAT
+   already decodes (no need to know TE in us). Sweeps the timing scale to find the
+   exact `[min, max]` window where `kat --decode` succeeds and centers your overhead
+   right in the middle of the decoder's tolerance.
+3. **Manual: Calibrate with known pulse length (TE)** - fallback for advanced tuning
+   or protocols KAT does not decode yet. Enter the real TE of the signal you're
+   calibrating against if you know it (a protocol's documented TE is not always the
+   same as what a specific fob actually transmits).
 
-My calibrated values are for **example effective 64.44 us for FM476 and
-61.09 us for OOK270**, you can try these if your calibration fails (your values will
-be very similar).
+My calibrated values are for **example effective ~58-61 us for ASK (OOK270) and
+~64 us for FSK (FM476)**, you can try these if your calibration fails (your values
+will be very similar).
 
 More detailed guide for calibration is in the tool GUI directly.
 
@@ -191,12 +200,13 @@ different fob.
 - **Static operation**: it doesn´t run like Hack-RF or RTL-SDR, you need to handle guiding through menu, calibration and exact receiving time yourself
 - **Recording length**: 8192 samples (arduino nano). At a fine step that is ~120 ms - enough for one frame, not for a long sequence.
 - **Frequency**: only CC1101 bands (300-348 / 387-464 / 779-928 MHz).
-- ~~**Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.~~ this is hopefully fixed
+- ~~**Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.~~ fixed (strict hex-line filtering + boot banner drain)
 
 ## TO DO
 
 - Fix some ui issues and make it more understandable in some parts
-- Autocalibration (in testing), make this as easy to calibrate as possible
+- ~~Autocalibration (in testing), make this as easy to calibrate as possible~~ implemented (loop-rate measurement + KAT decode sweep, no SDR needed)
+- Experimental Live Read mode (continuous `rxraw` monitoring with live KAT decoding and quick frequency/preset switching)
 - ~~Test on android with otg cable to make this device as small as possible!~~ works now via Termux + `termux_usb_bridge.py`, see "Running on Android (Termux)" above
 
 ## Thanks
