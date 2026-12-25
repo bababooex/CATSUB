@@ -130,7 +130,7 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 
 Open **Settings** and set at least:
 - `Baud rate` to match your cc1101-tool build.
-- `Frequency` to the fobs frequency (usually 433.92 MHz).
+- `Frequency` to the fobs frequency (usually 433.92 MHz in EU).
 - `Preset` to the modulation your fob uses - ASK (`OOK650`/`OOK270`/`OOK101`) or FSK
   (`FM476`/`FM238`/`FM12K`). Not sure which? Pick a guess, calibration (next step)
   will tell you if it's off.
@@ -148,7 +148,7 @@ does not require recalibrating.
 Default configuration is 0 overhead and 50 us step for both ASK and FSK.
 
 **Calibrate timing** offers three modes (no HackRF/RTL-SDR required):
-1. **Auto: Measure firmware loop rate (no fob / no SDR)** - streams `rxraw` for a
+1. **Auto: Measure firmware loop rate (no fob / no SDR, simplest)** - streams `rxraw` for a
    few seconds in silence, measures your board's real sampling period from the host
    clock (automatically separating UART dump pauses), and checks UART utilization.
    Great as a quick first step and hardware sanity check.
@@ -161,15 +161,6 @@ Default configuration is 0 overhead and 50 us step for both ASK and FSK.
    calibrating against if you know it (a protocol's documented TE is not always the
    same as what a specific fob actually transmits).
 
-My calibrated values are for **example effective ~58-61 us for ASK (OOK270) and
-~64 us for FSK (FM476)**, you can try these if your calibration fails (your values
-will be very similar).
-
-More detailed guide for calibration is in the tool GUI directly.
-
-Calibration is then fine for many fobs, that have similar timing, for FSK,
-this is often worse with unknown and fast speeds, thus needing recalibration again.
-
 ### 3. Live Read (recommended daily workflow)
 
 **Live Read** streams `rxraw` continuously, extracts frames on the fly, decodes them
@@ -179,7 +170,7 @@ on-screen keyboard open).
 
 Live hotkeys:
 - `Up`/`Down` (or `j`/`k`) - select a captured frame (auto-follows the latest decoded frame).
-- `Enter` / `t` - push-to-talk **TX next** (`kat --emit-next` runs while RX stays live, then switches briefly to TX and back to RX).
+- `Enter` / `t` - push-to-talk style **TX next** (`kat --emit-next` runs while RX stays live, then switches briefly to TX and back to RX).
 - `b` - cycle the TX button on the fly (`same` / `lock` / `unlock` / `trunk` / `panic`).
 - `e` - open the full **Decode & Next** actions menu for the selected frame (custom button, steps ahead, keep/discard).
 - `f` / `p` - cycle frequency / preset (`ASK` and `FSK` calibrations switch automatically).
@@ -196,7 +187,7 @@ Live hotkeys:
 
 - **Resolution** = rxraw step + overhead. Coarse OOK fobs (pulses >= ~300 us) are fine. Fast FSK auto-fobs (half-bit ~13-65 us, e.g. Kia V3-V7, Ford V1, Honda) are borderline - you have to measure, and they may still not decode. Even once calibrated, their timing carries a real hardware error from the CC1101's FSK discriminator (its group delay is data-pattern dependent, unlike ASK's envelope detector) - slower FSK fobs (e.g. Kia V5) have enough margin in KAT's own decode tolerance to absorb it; faster ones may not, no matter how carefully you calibrate. This tool is not perfect, it is not replacement of some other supported devices by KAT.
 - **`recraw` is not recommended on fast FSK presets**, due to thermal noise, calibration and buffer size. On ASK, GDO0 (the pin it triggers on) rests low without a carrier, so noise rarely trips it. On FSK, GDO0 is an FM discriminator's output with no quiet idle state - it can toggle on thermal noise alone, the same way FM radio hisses between stations - so recraw's trigger can fire before the fob is even pressed. `rxraw` tends to work better there.
-- **Half-duplex & `rxraw` block gaps**: because `cc1101-tool` samples 1024 B blocks (~480 ms) and then pauses ~150 ms to print hex over UART, a very short single press can occasionally land on a block boundary; holding the button slightly longer (~0.5 s) makes single-press decodes in Live Read much more reliable.
+- **Half-duplex & `rxraw` block gaps**: because `cc1101-tool` samples 1024 B blocks (~480 ms) and then pauses ~150 ms to print hex over UART, a very short single press can occasionally land on a block boundary; holding the button slightly longer (~0.5 s) makes single-press decodes in Live Read much more reliable (not recommended for long range short signal capture)
 - **Recording length**: 8192 samples (arduino nano). At a fine step that is ~120 ms - enough for one frame, not for a long sequence.
 - **Frequency**: only CC1101 bands (300-348 / 387-464 / 779-928 MHz).
 - ~~**Capturing for the first time**: sometimes gets stuck on 11 samples for some reason, so discarding capture is the only option, needs fixing.~~ fixed (strict hex-line filtering + boot banner drain)
