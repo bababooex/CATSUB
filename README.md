@@ -96,7 +96,7 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 ## User menu
 | Menu option | Purpose |
 |---|---|
-| 0. Live Read | Continuous `rxraw` monitor with live KAT decoding, SDR-style activity waterfall, frequency hopping, and push-to-talk `TX next` |
+| 0. Live Read | Continuous `rxraw` monitor with live KAT decoding, SDR-style activity waterfall, frequency hopping, and "push-to-talk style" `TX next` |
 | 1. Capture (rxraw) -> .sub | Timed `rxraw` capture window on set modulation and frequency, not limited by buffer size |
 | 2. Capture (recraw, single trigger) -> .sub | Single trigger mode, good for short bursts and slow protocols |
 | 3. Import hex dump -> .sub | Tries to convert existing hex dump from cc1101-tool, needs step, what was used for capture |
