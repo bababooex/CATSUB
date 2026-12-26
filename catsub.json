@@ -9,10 +9,9 @@
     "FSK": 50
   },
   "overhead_us": 0.0,
-  "overhead_by_preset": {
-    "FM476": 0.0,
-    "OOK270": 0.0,
-    "FM238": 0.0
+  "overhead_by_mod": {
+    "ASK": 0.0,
+    "FSK": 0.0
   },
   "tx_overhead_trim_us": 0.0,
   "denoise_enabled": true,
