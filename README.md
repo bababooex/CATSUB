@@ -167,14 +167,18 @@ Default configuration is 0 overhead and 50 us step for both ASK and FSK.
 **Live Read** streams `rxraw` continuously, extracts frames on the fly, decodes them
 in a background thread with KAT, and shows a top-to-bottom SDR-style signal activity
 waterfall that adapts to your terminal size (works cleanly in Termux even with the
-on-screen keyboard open).
+on-screen keyboard open). On FSK presets, a built-in **soft FM squelch** filters out
+continuous thermal hiss automatically and keeps the waterfall quiet until a real
+signal arrives.
 
 Live hotkeys:
 - `Up`/`Down` (or `j`/`k`) - select a captured frame (auto-follows the latest decoded frame).
-- `Enter` / `t` - push-to-talk style **TX next** (`kat --emit-next` runs while RX stays live, then switches briefly to TX and back to RX).
+- `Enter` / `t` - push-to-talk style **TX next** (`kat --emit-next` runs while RX stays live, then switches briefly to TX and back to RX; automatically falls back to raw **TX replay** if KAT cannot handle/emulate the signal).
 - `b` - cycle the TX button on the fly (`same` / `lock` / `unlock` / `trunk` / `panic`).
 - `e` - open the full **Decode & Next** actions menu for the selected frame (custom button, steps ahead, keep/discard).
-- `f` / `p` - cycle frequency / preset (`ASK` and `FSK` calibrations switch automatically).
+- `f` / `p` - cycle frequency / preset (`ASK` and `FSK` calibrations, squelch, and window switch automatically).
+- `+` / `-` - tune soft squelch live, stored separately for `ASK` (default `OFF`, optional for noisy OOK environments) and `FSK` (default `3.0`); `0` resets squelch & window to defaults.
+- `m` - cycle max capture window length (`1–5 s`, default `2 s`), stored separately for `ASK` and `FSK`.
 - `h` - toggle frequency hopping (`433.92 <-> 868.35 MHz`, auto-pauses when a signal arrives).
 - `s` / `c` / `d` / `w` / `q` - save selected frame as `.sub` + `.meta`, clear screen/history, toggle denoise, toggle waterfall, quit.
 
@@ -187,7 +191,7 @@ Live hotkeys:
 ## Limitations and known bugs
 
 - **Resolution** = rxraw step + overhead. Some ASK/FSK auto-fobs use custom presets (Datsun-Lada, Ford_V1) and are harder to capture - you can try to calibrate against them, but they will probably not decode properly. It is also because their timing speed is often in lower hundreds of uS. This tool is not perfect, it is not replacement of some other supported devices by KAT. For this purpose, use Hack-RF instead. Maybe adding more presets would help this?
-- **`recraw` is not recommended on fast FSK presets**, due to thermal noise, calibration and buffer size. On ASK, GDO0 (the pin it triggers on) rests low without a carrier, so noise rarely trips it. On FSK, GDO0 is an FM discriminator's output with no quiet idle state - it can toggle on thermal noise alone, the same way FM radio hisses between stations - so recraw's trigger can fire before the fob is even pressed. `rxraw` tends to work better there. Also, this makes a lot of activity in `live read mode`.
+- **`recraw` is not recommended on fast FSK presets**, due to thermal noise, calibration and buffer size. On ASK, GDO0 (the pin it triggers on) rests low without a carrier, so noise rarely trips it. On FSK, GDO0 is an FM discriminator's output with no quiet idle state - it can toggle on thermal noise alone, the same way FM radio hisses between stations - so recraw's trigger can fire before the fob is even pressed. `rxraw` (and **Live Read** with its FSK soft squelch, tunable via `+`/`-`) works much better there.
 - **Half-duplex & `rxraw` block gaps**: because `cc1101-tool` samples 1024 B blocks (~480 ms) and then pauses ~150 ms to print hex over UART, a very short single press can occasionally land on a block boundary; holding the button slightly longer (~0.5 s) makes single-press decodes in Live Read much more reliable (not recommended for long range short signal capture).
 - **Recording length**: 8192 samples (arduino nano). At a fine step that is ~120 ms - enough for one frame, not for a long sequence.
 - **Frequency**: only CC1101 bands (300-348 / 387-464 / 779-928 MHz).
