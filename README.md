@@ -94,6 +94,7 @@ The resulting binary ends up at `~/KAT/target/release/kat` - in CATSUB's
 **Settings -> KAT binary**, the "Termux build" quick-pick already points there.
 
 ## User menu
+Get to know menu and settings first, so you don´t get confused and lost in them.
 | Menu option | Purpose |
 |---|---|
 | 0. Live Read | Continuous `rxraw` monitor with live KAT decoding, SDR-style activity waterfall, frequency hopping, and "push-to-talk style" `TX next` |
