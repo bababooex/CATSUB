@@ -110,6 +110,7 @@ class StreamFrameExtractor:
         denoise_enabled: bool = False,
         denoise_min_samples: int = 2,
         fsk_squelch: bool = False,
+        fsk_squelch_open: float = 3.0,
         max_frame_samples: int = 35000,
     ) -> None:
         self.min_gap_samples = max(10, int(min_gap_samples))
@@ -117,6 +118,7 @@ class StreamFrameExtractor:
         self.denoise_enabled = bool(denoise_enabled)
         self.denoise_min_samples = max(2, int(denoise_min_samples))
         self.fsk_squelch = bool(fsk_squelch)
+        self.fsk_squelch_open = float(fsk_squelch_open)
         self.max_frame_samples = max(1000, int(max_frame_samples))
 
         self._line_buf: str = ""
@@ -188,6 +190,10 @@ class StreamFrameExtractor:
             self._sq_pre.clear()
             return
 
+        open_th = self.fsk_squelch_open
+        close_th = max(1.6, open_th - 0.4)
+        hold_th = max(1.8, open_th - 0.2)
+
         # Update O(1) sliding window of recent run lengths (cap single run at 40
         # so one giant spike doesn't falsely keep squelch open for 20 runs).
         capped = min(count, 40)
@@ -199,7 +205,7 @@ class StreamFrameExtractor:
 
         if not self._sq_open:
             self._sq_pre.append((level, count))
-            if len(self._sq_win) >= 16 and avg_run >= 3.0:
+            if len(self._sq_win) >= 16 and avg_run >= open_th:
                 # Carrier detected: open squelch and prepend pre-roll buffer so
                 # the leading preamble pulses are not lost.
                 self._sq_open = True
@@ -214,10 +220,10 @@ class StreamFrameExtractor:
         self._current.append((level, count))
         self._cur_samples += count
 
-        if avg_run < 2.6:
+        if avg_run < close_th:
             self._sq_noise_samples += count
             self._sq_noise_runs += 1
-        elif avg_run >= 2.8:
+        elif avg_run >= hold_th:
             self._sq_noise_samples = 0
             self._sq_noise_runs = 0
 
@@ -239,7 +245,7 @@ class StreamFrameExtractor:
             self._emit_if_valid(out_frames)
 
     def _push_run(self, level: bool, count: int, out_frames: List[List[parse.Run]]) -> None:
-        if self.fsk_squelch:
+        if self.fsk_squelch and self.fsk_squelch_open > 0.0:
             self._push_run_fsk(level, count, out_frames)
             return
         if not level and count >= self.min_gap_samples:
@@ -370,11 +376,12 @@ class ActivityWaterfall:
         high_samples: int,
         total_samples: int,
         fsk_mode: bool = False,
+        fsk_floor: float = 2.6,
     ) -> int:
         """Map sample activity into 0..8 for sparkline/waterfall rendering.
 
         On FSK, thermal noise produces ~2.0 samples/run constantly, so score
-        structured signal coherence (avg_run > 2.6) rather than raw edges.
+        structured signal coherence (avg_run > fsk_floor) rather than raw edges.
         """
         if total_samples <= 0:
             return 0
@@ -382,9 +389,9 @@ class ActivityWaterfall:
             if transitions <= 0:
                 return 0
             avg_run = float(total_samples) / float(transitions)
-            if avg_run <= 2.6:
+            if avg_run <= fsk_floor:
                 return 0
-            raw = min(1.0, (avg_run - 2.6) / 5.0)
+            raw = min(1.0, (avg_run - fsk_floor) / 5.0)
             return max(1, min(8, int(round(raw * 8.0))))
         edge_rate = transitions / float(total_samples)
         duty = high_samples / float(total_samples)
@@ -439,8 +446,12 @@ class ActivityWaterfall:
         total_samples: int,
         lane: Optional[int] = None,
         fsk_mode: bool = False,
+        fsk_floor: float = 2.6,
     ) -> int:
-        level = self.score(transitions, high_samples, total_samples, fsk_mode=fsk_mode)
+        level = self.score(
+            transitions, high_samples, total_samples,
+            fsk_mode=fsk_mode, fsk_floor=fsk_floor,
+        )
         self._history.append(level)
         # Push newest time slice at the TOP so older slices scroll DOWN like an SDR waterfall.
         self._wf_rows.appendleft(self._build_wf_row(level, lane=lane))
@@ -736,6 +747,7 @@ def run_live_read(
     cur_freq = float(cfg.freq_mhz)
     cur_preset = cfg.preset if cfg.preset in presets.PRESETS else presets.DEFAULT_OOK_PRESET
     cur_denoise = bool(getattr(cfg, "denoise_enabled", False))
+    fsk_sq_thresh = 3.0  # live FSK soft-squelch open threshold (0.0 = OFF, default 3.0)
     tx_btn_idx = 0  # index into _TX_BUTTONS (0 = keep captured button)
     hop_enabled = False
     hop_idx = 0
@@ -805,6 +817,7 @@ def run_live_read(
         denoise_enabled=cur_denoise,
         denoise_min_samples=int(getattr(cfg, "denoise_min_samples", 2)),
         fsk_squelch=(presets.mod_key(cur_preset) == "FSK"),
+        fsk_squelch_open=fsk_sq_thresh,
     )
     waterfall = ActivityWaterfall(width=44, rows=6)
     keys = _KeyReader()
@@ -887,6 +900,10 @@ def run_live_read(
         sel = _selected_frame()
         sel_txt = f"#{sel.seq}" if sel is not None else "-"
         btn_txt = _TX_BUTTONS[tx_btn_idx] or "same"
+        sq_part = ""
+        if mod == "FSK":
+            sq_lbl = f"{fsk_sq_thresh:.1f}" if fsk_sq_thresh > 0.0 else "OFF"
+            sq_part = f" | Sq:{sq_lbl}"
         sep = "-" * min(68, max_col)
 
         header_lines: List[str] = [
@@ -897,7 +914,7 @@ def run_live_read(
                 max_col,
             ),
             _clip(
-                f"Btn:{btn_txt} | Sel:{sel_txt} | Fr:{seq}({decoded_count}) | "
+                f"Btn:{btn_txt}{sq_part} | Sel:{sel_txt} | Fr:{seq}({decoded_count}) | "
                 f"Dn:{'ON' if cur_denoise else 'OFF'} | Hop:{hop_txt}",
                 max_col,
             ),
@@ -918,11 +935,16 @@ def run_live_read(
             header_lines.append(_clip(f"Activity:  [{waterfall.render_sparkline()}]", max_col))
         header_lines.append(sep)
 
+        keys_line2 = (
+            "[f] freq [p] preset [+/-] sq [h] hop [c] clr [d] dn [w] wf [q] quit"
+            if mod == "FSK"
+            else "[f] freq [p] preset [h] hop [c] clr [d] denoise [w] wf [q] quit"
+        )
         footer_lines: List[str] = [
             sep,
             _clip(f"Status: {status_note}", max_col),
             _clip("[Up/Down/j/k] sel [Enter/t] TX [b] btn [e] act [s] save", max_col),
-            _clip("[f] freq [p] preset [h] hop [c] clr [d] denoise [w] wf [q] quit", max_col),
+            _clip(keys_line2, max_col),
         ]
 
         max_frame_rows = max(2, rows - len(header_lines) - len(footer_lines))
@@ -1043,9 +1065,11 @@ def run_live_read(
             if now - last_act_tick >= 0.15:
                 tr, hi, tot = extractor.pop_activity()
                 lane = hop_idx if hop_enabled else None
+                sq_floor = max(1.6, fsk_sq_thresh - 0.4) if fsk_sq_thresh > 0.0 else 2.0
                 waterfall.push(
                     tr, hi, tot, lane=lane,
                     fsk_mode=(presets.mod_key(cur_preset) == "FSK"),
+                    fsk_floor=sq_floor,
                 )
                 last_act_tick = now
                 dirty.set()
@@ -1226,6 +1250,24 @@ def run_live_read(
                         work = Path(cfg.work_dir).expanduser()
                         saved = save_live_frame(target, work)
                         status_note = f"Saved #{target.seq} -> {saved.name}"
+                    dirty.set()
+                elif k in ("+", "="):
+                    fsk_sq_thresh = 2.0 if fsk_sq_thresh <= 0.0 else min(6.0, round(fsk_sq_thresh + 0.2, 1))
+                    extractor.fsk_squelch_open = fsk_sq_thresh
+                    note_extra = "" if presets.mod_key(cur_preset) == "FSK" else " (FSK only)"
+                    status_note = f"FSK squelch: {fsk_sq_thresh:.1f} (def 3.0, 0=reset){note_extra}"
+                    dirty.set()
+                elif k == "-":
+                    fsk_sq_thresh = 0.0 if fsk_sq_thresh <= 2.0 else round(fsk_sq_thresh - 0.2, 1)
+                    extractor.fsk_squelch_open = fsk_sq_thresh
+                    note_extra = "" if presets.mod_key(cur_preset) == "FSK" else " (FSK only)"
+                    sq_lbl = "OFF" if fsk_sq_thresh <= 0.0 else f"{fsk_sq_thresh:.1f}"
+                    status_note = f"FSK squelch: {sq_lbl} (def 3.0, 0=reset){note_extra}"
+                    dirty.set()
+                elif k == "0":
+                    fsk_sq_thresh = 3.0
+                    extractor.fsk_squelch_open = fsk_sq_thresh
+                    status_note = "FSK squelch reset to default (3.0)"
                     dirty.set()
 
             # 5) Redraw UI at most ~10 Hz when dirty.
