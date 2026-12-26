@@ -47,7 +47,7 @@ except ImportError:  # Windows fallback
     tty = None
     _HAS_TERMIOS = False
 
-
+"""constants, play with them as you like"""
 _SPARK_CHARS = " ▁▂▃▄▅▆▇█"
 _WF_CHARS = " ·░▒▓█"
 _HOP_FREQS_MHZ = (433.92, 868.35)
