@@ -516,6 +516,23 @@ def test_liveread():
           and any(c.startswith("playraw 50") for c in fast_cmds),
           fast_cmds)
 
+    # 7) FSK Soft Squelch: rejects continuous FM thermal hiss, cleanly slices out
+    #    a structured FSK burst embedded in hiss without needing a LOW silence gap.
+    fsk_ex = liveread.StreamFrameExtractor(min_gap_samples=900, min_runs=10, fsk_squelch=True)
+    hiss = ("AA55" * 120).encode("ascii")  # 1-sample toggles (avg_run = 1.0)
+    fsk_burst = ("FF00" * 20).encode("ascii")  # 8-sample structured runs
+    check("fsk squelch stays closed on continuous FM hiss",
+          fsk_ex.feed(hiss + b"\r\n") == [])
+    fsk_frames = fsk_ex.feed(hiss + fsk_burst + hiss + hiss + b"\r\n")
+    check("fsk squelch extracts embedded FSK burst and trims trailing hiss",
+          len(fsk_frames) == 1 and 20 <= len(fsk_frames[0]) <= 80,
+          (len(fsk_frames), len(fsk_frames[0]) if fsk_frames else 0))
+
+    # 8) FSK-mode waterfall scores FM hiss (avg_run ~2.0) as idle (0) and real FSK high.
+    check("fsk waterfall scores FM hiss as idle and FSK signal high",
+          liveread.ActivityWaterfall.score(500, 500, 1000, fsk_mode=True) == 0
+          and liveread.ActivityWaterfall.score(150, 500, 1000, fsk_mode=True) >= 6)
+
 
 def main():
     test_parse()
