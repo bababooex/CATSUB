@@ -972,7 +972,7 @@ def _cmd_calibrate_loop_rate(session: Session) -> None:
             "",
             "! WARNING: UART link is near saturation (>= 85%).",
             "  The serial port is likely throttling `rxraw` - increase baud rate",
-            "  (e.g. 250000 on 16 MHz Arduino) or use a coarser rxraw step.",
+            "  (e.g. 250000 on 8 MHz Arduino) or use a coarser rxraw step.",
         ]
     if res.mode == "continuous" and res.r_squared < 0.99:
         lines += [
