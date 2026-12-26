@@ -196,6 +196,7 @@ Live hotkeys:
 ## TO DO
 
 - Fix some ui issues and make it more understandable in some parts
+- Add ability to use decryption, like hitag2 for fiat etc.
 - ~~Autocalibration (in testing), make this as easy to calibrate as possible~~ implemented (loop-rate measurement + KAT decode sweep, no SDR needed)
 - ~~Experimental Live Read mode (continuous `rxraw` monitoring with live KAT decoding and quick frequency/preset switching)~~ implemented as **Live Read** (with top-to-bottom waterfall, frequency hopping, and push-to-talk TX next)
 - ~~Test on android with otg cable to make this device as small as possible!~~ works now via Termux + `termux_usb_bridge.py`, see "Running on Android (Termux)" above
