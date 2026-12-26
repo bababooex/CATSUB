@@ -732,6 +732,19 @@ class _KeyReader:
         return self._buf.popleft() if self._buf else None
 
 
+_DEFAULT_SQ_BY_MOD = {"ASK": 0.0, "FSK": 3.0}
+_DEFAULT_WIN_S = 2
+_WIN_MIN_S = 1
+_WIN_MAX_S = 5
+
+
+def _max_samples_for_window(win_s: int, step_us: int, overhead_us: float) -> int:
+    """Convert a capture window in seconds (1..5) to sample count using effective step."""
+    eff = max(10.0, float(step_us) + float(overhead_us))
+    clamped = max(_WIN_MIN_S, min(_WIN_MAX_S, int(win_s)))
+    return max(1000, int(round(clamped * 1_000_000.0 / eff)))
+
+
 def run_live_read(
     session,
     on_actions: Optional[Callable[[object, Path], None]] = None,
@@ -747,7 +760,9 @@ def run_live_read(
     cur_freq = float(cfg.freq_mhz)
     cur_preset = cfg.preset if cfg.preset in presets.PRESETS else presets.DEFAULT_OOK_PRESET
     cur_denoise = bool(getattr(cfg, "denoise_enabled", False))
-    fsk_sq_thresh = 3.0  # live FSK soft-squelch open threshold (0.0 = OFF, default 3.0)
+    # Per-modulation live soft-squelch (ASK default OFF, FSK default 3.0) and max window (1-5s, default 2s).
+    sq_by_mod = dict(_DEFAULT_SQ_BY_MOD)
+    win_by_mod = {"ASK": _DEFAULT_WIN_S, "FSK": _DEFAULT_WIN_S}
     tx_btn_idx = 0  # index into _TX_BUTTONS (0 = keep captured button)
     hop_enabled = False
     hop_idx = 0
@@ -816,13 +831,23 @@ def run_live_read(
         min_runs=10,
         denoise_enabled=cur_denoise,
         denoise_min_samples=int(getattr(cfg, "denoise_min_samples", 2)),
-        fsk_squelch=(presets.mod_key(cur_preset) == "FSK"),
-        fsk_squelch_open=fsk_sq_thresh,
     )
     waterfall = ActivityWaterfall(width=44, rows=6)
     keys = _KeyReader()
 
     radio = session.radio()
+
+    def _apply_mod_settings() -> None:
+        mod = presets.mod_key(cur_preset)
+        sq = sq_by_mod[mod]
+        win_s = win_by_mod[mod]
+        extractor.fsk_squelch = (sq > 0.0)
+        extractor.fsk_squelch_open = sq
+        extractor.max_frame_samples = _max_samples_for_window(
+            win_s, cfg.step_for(cur_preset), cfg.overhead_for(cur_preset)
+        )
+
+    _apply_mod_settings()
 
     def _tune_and_start(full_preset: bool = True) -> None:
         step = cfg.step_for(cur_preset)
@@ -831,7 +856,7 @@ def run_live_read(
         else:
             radio.set_frequency(cur_freq, idle=0.08)
         radio.cmd("flush", idle=0.08)
-        extractor.fsk_squelch = (presets.mod_key(cur_preset) == "FSK")
+        _apply_mod_settings()
         extractor.reset()
         radio.start_rxraw(step)
 
@@ -900,10 +925,9 @@ def run_live_read(
         sel = _selected_frame()
         sel_txt = f"#{sel.seq}" if sel is not None else "-"
         btn_txt = _TX_BUTTONS[tx_btn_idx] or "same"
-        sq_part = ""
-        if mod == "FSK":
-            sq_lbl = f"{fsk_sq_thresh:.1f}" if fsk_sq_thresh > 0.0 else "OFF"
-            sq_part = f" | Sq:{sq_lbl}"
+        cur_sq = sq_by_mod[mod]
+        cur_win = win_by_mod[mod]
+        sq_lbl = f"{cur_sq:.1f}" if cur_sq > 0.0 else "OFF"
         sep = "-" * min(68, max_col)
 
         header_lines: List[str] = [
@@ -914,8 +938,8 @@ def run_live_read(
                 max_col,
             ),
             _clip(
-                f"Btn:{btn_txt}{sq_part} | Sel:{sel_txt} | Fr:{seq}({decoded_count}) | "
-                f"Dn:{'ON' if cur_denoise else 'OFF'} | Hop:{hop_txt}",
+                f"Btn:{btn_txt} | Sq:{sq_lbl} | Win:{cur_win}s | Sel:{sel_txt} | "
+                f"Fr:{seq}({decoded_count}) | Dn:{'ON' if cur_denoise else 'OFF'} | Hop:{hop_txt}",
                 max_col,
             ),
         ]
@@ -935,16 +959,11 @@ def run_live_read(
             header_lines.append(_clip(f"Activity:  [{waterfall.render_sparkline()}]", max_col))
         header_lines.append(sep)
 
-        keys_line2 = (
-            "[f] freq [p] preset [+/-] sq [h] hop [c] clr [d] dn [w] wf [q] quit"
-            if mod == "FSK"
-            else "[f] freq [p] preset [h] hop [c] clr [d] denoise [w] wf [q] quit"
-        )
         footer_lines: List[str] = [
             sep,
             _clip(f"Status: {status_note}", max_col),
             _clip("[Up/Down/j/k] sel [Enter/t] TX [b] btn [e] act [s] save", max_col),
-            _clip(keys_line2, max_col),
+            _clip("[f] frq [p] pre [+/-] sq [m] win [h] hop [c] clr [d] dn [w] wf [q] quit", max_col),
         ]
 
         max_frame_rows = max(2, rows - len(header_lines) - len(footer_lines))
@@ -1065,10 +1084,12 @@ def run_live_read(
             if now - last_act_tick >= 0.15:
                 tr, hi, tot = extractor.pop_activity()
                 lane = hop_idx if hop_enabled else None
-                sq_floor = max(1.6, fsk_sq_thresh - 0.4) if fsk_sq_thresh > 0.0 else 2.0
+                cur_mod = presets.mod_key(cur_preset)
+                cur_sq = sq_by_mod[cur_mod]
+                sq_floor = max(1.6, cur_sq - 0.4) if cur_sq > 0.0 else 2.0
                 waterfall.push(
                     tr, hi, tot, lane=lane,
-                    fsk_mode=(presets.mod_key(cur_preset) == "FSK"),
+                    fsk_mode=(cur_mod == "FSK"),
                     fsk_floor=sq_floor,
                 )
                 last_act_tick = now
@@ -1252,22 +1273,44 @@ def run_live_read(
                         status_note = f"Saved #{target.seq} -> {saved.name}"
                     dirty.set()
                 elif k in ("+", "="):
-                    fsk_sq_thresh = 2.0 if fsk_sq_thresh <= 0.0 else min(6.0, round(fsk_sq_thresh + 0.2, 1))
-                    extractor.fsk_squelch_open = fsk_sq_thresh
-                    note_extra = "" if presets.mod_key(cur_preset) == "FSK" else " (FSK only)"
-                    status_note = f"FSK squelch: {fsk_sq_thresh:.1f} (def 3.0, 0=reset){note_extra}"
+                    cur_mod = presets.mod_key(cur_preset)
+                    cur_sq = sq_by_mod[cur_mod]
+                    cur_sq = 2.0 if cur_sq <= 0.0 else min(6.0, round(cur_sq + 0.2, 1))
+                    sq_by_mod[cur_mod] = cur_sq
+                    _apply_mod_settings()
+                    def_v = _DEFAULT_SQ_BY_MOD[cur_mod]
+                    def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
+                    status_note = f"{cur_mod} squelch: {cur_sq:.1f} (def {def_lbl}, 0=reset)"
                     dirty.set()
                 elif k == "-":
-                    fsk_sq_thresh = 0.0 if fsk_sq_thresh <= 2.0 else round(fsk_sq_thresh - 0.2, 1)
-                    extractor.fsk_squelch_open = fsk_sq_thresh
-                    note_extra = "" if presets.mod_key(cur_preset) == "FSK" else " (FSK only)"
-                    sq_lbl = "OFF" if fsk_sq_thresh <= 0.0 else f"{fsk_sq_thresh:.1f}"
-                    status_note = f"FSK squelch: {sq_lbl} (def 3.0, 0=reset){note_extra}"
+                    cur_mod = presets.mod_key(cur_preset)
+                    cur_sq = sq_by_mod[cur_mod]
+                    cur_sq = 0.0 if cur_sq <= 2.0 else round(cur_sq - 0.2, 1)
+                    sq_by_mod[cur_mod] = cur_sq
+                    _apply_mod_settings()
+                    def_v = _DEFAULT_SQ_BY_MOD[cur_mod]
+                    def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
+                    sq_lbl = "OFF" if cur_sq <= 0.0 else f"{cur_sq:.1f}"
+                    status_note = f"{cur_mod} squelch: {sq_lbl} (def {def_lbl}, 0=reset)"
                     dirty.set()
                 elif k == "0":
-                    fsk_sq_thresh = 3.0
-                    extractor.fsk_squelch_open = fsk_sq_thresh
-                    status_note = "FSK squelch reset to default (3.0)"
+                    cur_mod = presets.mod_key(cur_preset)
+                    sq_by_mod[cur_mod] = _DEFAULT_SQ_BY_MOD[cur_mod]
+                    win_by_mod[cur_mod] = _DEFAULT_WIN_S
+                    _apply_mod_settings()
+                    def_v = sq_by_mod[cur_mod]
+                    def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
+                    status_note = f"{cur_mod} reset: sq={def_lbl}, win={_DEFAULT_WIN_S}s"
+                    dirty.set()
+                elif k == "m":
+                    cur_mod = presets.mod_key(cur_preset)
+                    nxt = win_by_mod[cur_mod] + 1
+                    win_by_mod[cur_mod] = _WIN_MIN_S if nxt > _WIN_MAX_S else nxt
+                    _apply_mod_settings()
+                    status_note = (
+                        f"{cur_mod} max window: {win_by_mod[cur_mod]}s "
+                        f"({extractor.max_frame_samples} samp, def {_DEFAULT_WIN_S}s)"
+                    )
                     dirty.set()
 
             # 5) Redraw UI at most ~10 Hz when dirty.

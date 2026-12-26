@@ -553,6 +553,16 @@ def test_liveread():
           liveread.ActivityWaterfall.score(250, 500, 1000, fsk_mode=True, fsk_floor=4.5) == 0
           and liveread.ActivityWaterfall.score(250, 500, 1000, fsk_mode=True, fsk_floor=2.2) > 0)
 
+    # 10) Dynamic max capture window (1..5 s, default 2 s) scales with effective step.
+    s1 = liveread._max_samples_for_window(1, 50, 8.27)
+    s2 = liveread._max_samples_for_window(2, 50, 8.27)
+    s5 = liveread._max_samples_for_window(5, 50, 8.27)
+    check("max_samples_for_window scales 1s/2s/5s and clamps out-of-range",
+          16000 <= s1 <= 18000 and 33000 <= s2 <= 36000 and 84000 <= s5 <= 87000
+          and liveread._max_samples_for_window(0, 50, 8.27) == s1
+          and liveread._max_samples_for_window(9, 50, 8.27) == s5,
+          (s1, s2, s5))
+
 
 def main():
     test_parse()
