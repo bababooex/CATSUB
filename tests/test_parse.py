@@ -516,6 +516,53 @@ def test_liveread():
           and any(c.startswith("playraw 50") for c in fast_cmds),
           fast_cmds)
 
+    # 7) FSK Soft Squelch: rejects continuous FM thermal hiss, cleanly slices out
+    #    a structured FSK burst embedded in hiss without needing a LOW silence gap.
+    fsk_ex = liveread.StreamFrameExtractor(min_gap_samples=900, min_runs=10, fsk_squelch=True)
+    hiss = ("AA55" * 120).encode("ascii")  # 1-sample toggles (avg_run = 1.0)
+    fsk_burst = ("FF00" * 20).encode("ascii")  # 8-sample structured runs
+    check("fsk squelch stays closed on continuous FM hiss",
+          fsk_ex.feed(hiss + b"\r\n") == [])
+    fsk_frames = fsk_ex.feed(hiss + fsk_burst + hiss + hiss + b"\r\n")
+    check("fsk squelch extracts embedded FSK burst and trims trailing hiss",
+          len(fsk_frames) == 1 and 20 <= len(fsk_frames[0]) <= 80,
+          (len(fsk_frames), len(fsk_frames[0]) if fsk_frames else 0))
+
+    # 8) FSK-mode waterfall scores FM hiss (avg_run ~2.0) as idle (0) and real FSK high.
+    check("fsk waterfall scores FM hiss as idle and FSK signal high",
+          liveread.ActivityWaterfall.score(500, 500, 1000, fsk_mode=True) == 0
+          and liveread.ActivityWaterfall.score(150, 500, 1000, fsk_mode=True) >= 6)
+
+    # 9) Adjustable FSK squelch threshold: stricter threshold rejects moderate runs,
+    #    and 0.0 disables FSK squelch (falling back to normal silence-gap mode).
+    mid_burst = ("F0F0" * 20).encode("ascii")  # 4-sample runs (avg_run = 4.0)
+    fsk_strict = liveread.StreamFrameExtractor(
+        min_gap_samples=900, min_runs=10, fsk_squelch=True, fsk_squelch_open=5.0,
+    )
+    check("stricter fsk_squelch_open=5.0 rejects 4-sample burst",
+          fsk_strict.feed(hiss + mid_burst + hiss + b"\r\n") == [])
+    fsk_strict.fsk_squelch_open = 3.0
+    check("lowering fsk_squelch_open live to 3.0 accepts 4-sample burst",
+          len(fsk_strict.feed(hiss + mid_burst + hiss + hiss + b"\r\n")) == 1)
+    fsk_off = liveread.StreamFrameExtractor(
+        min_gap_samples=64, min_runs=10, fsk_squelch=True, fsk_squelch_open=0.0,
+    )
+    check("fsk_squelch_open=0.0 disables FSK squelch and uses gap mode",
+          len(fsk_off.feed(("FF00" * 8 + "00" * 10 + "\r\n").encode("ascii"))) == 1)
+    check("fsk waterfall respects custom fsk_floor",
+          liveread.ActivityWaterfall.score(250, 500, 1000, fsk_mode=True, fsk_floor=4.5) == 0
+          and liveread.ActivityWaterfall.score(250, 500, 1000, fsk_mode=True, fsk_floor=2.2) > 0)
+
+    # 10) Dynamic max capture window (1..5 s, default 2 s) scales with effective step.
+    s1 = liveread._max_samples_for_window(1, 50, 8.27)
+    s2 = liveread._max_samples_for_window(2, 50, 8.27)
+    s5 = liveread._max_samples_for_window(5, 50, 8.27)
+    check("max_samples_for_window scales 1s/2s/5s and clamps out-of-range",
+          16000 <= s1 <= 18000 and 33000 <= s2 <= 36000 and 84000 <= s5 <= 87000
+          and liveread._max_samples_for_window(0, 50, 8.27) == s1
+          and liveread._max_samples_for_window(9, 50, 8.27) == s5,
+          (s1, s2, s5))
+
 
 def main():
     test_parse()

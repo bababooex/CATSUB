@@ -93,25 +93,48 @@ class StreamFrameExtractor:
     split across two reads), drops firmware echo/banner lines using the same
     strict rules as `capture.hex_payload()`, and tracks per-interval edge
     activity for the live sparkline/waterfall.
+
+    On FSK presets (`fsk_squelch=True`), the CC1101 FM discriminator outputs
+    continuous thermal noise (~2.0 samples/run) with no quiet LOW idle state,
+    so a plain LOW-gap splitter would accumulate 10+ seconds of noise. The
+    soft FM squelch monitors a sliding window of run lengths: it stays closed
+    during random 1-2 sample noise, opens (with a small pre-roll buffer to
+    preserve preambles) when FM capture produces structured runs (avg >= 3.0),
+    and closes + trims trailing noise once the window drops back into hiss.
     """
 
     def __init__(
         self,
-        min_gap_samples: int = 400,
+        min_gap_samples: int = 900,
         min_runs: int = 10,
         denoise_enabled: bool = False,
         denoise_min_samples: int = 2,
+        fsk_squelch: bool = False,
+        fsk_squelch_open: float = 3.0,
+        max_frame_samples: int = 35000,
     ) -> None:
         self.min_gap_samples = max(10, int(min_gap_samples))
         self.min_runs = max(2, int(min_runs))
         self.denoise_enabled = bool(denoise_enabled)
         self.denoise_min_samples = max(2, int(denoise_min_samples))
+        self.fsk_squelch = bool(fsk_squelch)
+        self.fsk_squelch_open = float(fsk_squelch_open)
+        self.max_frame_samples = max(1000, int(max_frame_samples))
 
         self._line_buf: str = ""
         self._odd_nibble: str = ""
         self._last_bit: int = -1
         self._last_count: int = 0
         self._current: List[parse.Run] = []
+        self._cur_samples: int = 0
+
+        # FSK soft-squelch state (sliding window of 20 runs + 24-run pre-buffer).
+        self._sq_win: Deque[int] = deque(maxlen=20)
+        self._sq_sum: int = 0
+        self._sq_pre: Deque[parse.Run] = deque(maxlen=24)
+        self._sq_open: bool = False
+        self._sq_noise_samples: int = 0
+        self._sq_noise_runs: int = 0
 
         # Activity counters since last pop_activity() call.
         self._act_transitions: int = 0
@@ -125,6 +148,13 @@ class StreamFrameExtractor:
         self._last_bit = -1
         self._last_count = 0
         self._current = []
+        self._cur_samples = 0
+        self._sq_win.clear()
+        self._sq_sum = 0
+        self._sq_pre.clear()
+        self._sq_open = False
+        self._sq_noise_samples = 0
+        self._sq_noise_runs = 0
         self._act_transitions = 0
         self._act_high = 0
         self._act_total = 0
@@ -139,19 +169,92 @@ class StreamFrameExtractor:
 
     def _emit_if_valid(self, out_frames: List[List[parse.Run]]) -> None:
         if not self._current:
+            self._cur_samples = 0
             return
         frame = self._current
         self._current = []
+        self._cur_samples = 0
         if self.denoise_enabled:
             frame = parse.denoise_runs(frame, self.denoise_min_samples)
         if len(frame) >= self.min_runs and any(lvl for lvl, _ in frame):
             out_frames.append(frame)
 
+    def _push_run_fsk(self, level: bool, count: int, out_frames: List[List[parse.Run]]) -> None:
+        # Hard LOW gap still splits immediately if one occurs.
+        if not level and count >= self.min_gap_samples:
+            if self._sq_open:
+                self._sq_open = False
+                self._sq_noise_samples = 0
+                self._sq_noise_runs = 0
+                self._emit_if_valid(out_frames)
+            self._sq_pre.clear()
+            return
+
+        open_th = self.fsk_squelch_open
+        close_th = max(1.6, open_th - 0.4)
+        hold_th = max(1.8, open_th - 0.2)
+
+        # Update O(1) sliding window of recent run lengths (cap single run at 40
+        # so one giant spike doesn't falsely keep squelch open for 20 runs).
+        capped = min(count, 40)
+        if len(self._sq_win) == self._sq_win.maxlen:
+            self._sq_sum -= self._sq_win[0]
+        self._sq_win.append(capped)
+        self._sq_sum += capped
+        avg_run = (self._sq_sum / float(len(self._sq_win))) if self._sq_win else 0.0
+
+        if not self._sq_open:
+            self._sq_pre.append((level, count))
+            if len(self._sq_win) >= 16 and avg_run >= open_th:
+                # Carrier detected: open squelch and prepend pre-roll buffer so
+                # the leading preamble pulses are not lost.
+                self._sq_open = True
+                self._sq_noise_samples = 0
+                self._sq_noise_runs = 0
+                self._current = list(self._sq_pre)
+                self._cur_samples = sum(c for _, c in self._current)
+                self._sq_pre.clear()
+            return
+
+        # Squelch is open: accumulate run and watch for return to FM thermal noise.
+        self._current.append((level, count))
+        self._cur_samples += count
+
+        if avg_run < close_th:
+            self._sq_noise_samples += count
+            self._sq_noise_runs += 1
+        elif avg_run >= hold_th:
+            self._sq_noise_samples = 0
+            self._sq_noise_runs = 0
+
+        hangover = min(self.min_gap_samples, 700)
+        if self._sq_noise_samples >= hangover:
+            # Trim trailing FM hiss runs that triggered the close.
+            if 0 < self._sq_noise_runs < len(self._current):
+                del self._current[-self._sq_noise_runs:]
+            self._sq_open = False
+            self._sq_noise_samples = 0
+            self._sq_noise_runs = 0
+            self._emit_if_valid(out_frames)
+            return
+
+        if self._cur_samples >= self.max_frame_samples:
+            self._sq_open = False
+            self._sq_noise_samples = 0
+            self._sq_noise_runs = 0
+            self._emit_if_valid(out_frames)
+
     def _push_run(self, level: bool, count: int, out_frames: List[List[parse.Run]]) -> None:
+        if self.fsk_squelch and self.fsk_squelch_open > 0.0:
+            self._push_run_fsk(level, count, out_frames)
+            return
         if not level and count >= self.min_gap_samples:
             self._emit_if_valid(out_frames)
         else:
             self._current.append((level, count))
+            self._cur_samples += count
+            if self._cur_samples >= self.max_frame_samples:
+                self._emit_if_valid(out_frames)
 
     def _consume_bytes(self, data: bytes, out_frames: List[List[parse.Run]]) -> None:
         segments = parse._BYTE_SEGMENTS
@@ -165,6 +268,9 @@ class StreamFrameExtractor:
                     # Flush an active frame as soon as a long LOW gap crosses the
                     # threshold, without waiting for the next HIGH edge to arrive.
                     if bit == 0 and self._current and self._last_count >= self.min_gap_samples:
+                        self._sq_open = False
+                        self._sq_noise_samples = 0
+                        self._sq_noise_runs = 0
                         self._emit_if_valid(out_frames)
                 else:
                     if self._last_count:
@@ -265,13 +371,31 @@ class ActivityWaterfall:
         self._wf_rows = deque(resized_rows, maxlen=new_r)
 
     @staticmethod
-    def score(transitions: int, high_samples: int, total_samples: int) -> int:
-        """Map sample activity into 0..8 for sparkline/waterfall rendering."""
+    def score(
+        transitions: int,
+        high_samples: int,
+        total_samples: int,
+        fsk_mode: bool = False,
+        fsk_floor: float = 2.6,
+    ) -> int:
+        """Map sample activity into 0..8 for sparkline/waterfall rendering.
+
+        On FSK, thermal noise produces ~2.0 samples/run constantly, so score
+        structured signal coherence (avg_run > fsk_floor) rather than raw edges.
+        """
         if total_samples <= 0:
             return 0
+        if fsk_mode:
+            if transitions <= 0:
+                return 0
+            avg_run = float(total_samples) / float(transitions)
+            if avg_run <= fsk_floor:
+                return 0
+            raw = min(1.0, (avg_run - fsk_floor) / 5.0)
+            return max(1, min(8, int(round(raw * 8.0))))
         edge_rate = transitions / float(total_samples)
         duty = high_samples / float(total_samples)
-        # Edge density is the primary cue (real OOK/FSK frames have many edges);
+        # Edge density is the primary cue (real OOK frames have many edges);
         # carrier duty adds a small floor for steady carrier bursts.
         raw = min(1.0, edge_rate * 12.0 + duty * 0.25)
         level = int(round(raw * 8.0))
@@ -321,8 +445,13 @@ class ActivityWaterfall:
         high_samples: int,
         total_samples: int,
         lane: Optional[int] = None,
+        fsk_mode: bool = False,
+        fsk_floor: float = 2.6,
     ) -> int:
-        level = self.score(transitions, high_samples, total_samples)
+        level = self.score(
+            transitions, high_samples, total_samples,
+            fsk_mode=fsk_mode, fsk_floor=fsk_floor,
+        )
         self._history.append(level)
         # Push newest time slice at the TOP so older slices scroll DOWN like an SDR waterfall.
         self._wf_rows.appendleft(self._build_wf_row(level, lane=lane))
@@ -603,6 +732,19 @@ class _KeyReader:
         return self._buf.popleft() if self._buf else None
 
 
+_DEFAULT_SQ_BY_MOD = {"ASK": 0.0, "FSK": 3.0}
+_DEFAULT_WIN_S = 2
+_WIN_MIN_S = 1
+_WIN_MAX_S = 5
+
+
+def _max_samples_for_window(win_s: int, step_us: int, overhead_us: float) -> int:
+    """Convert a capture window in seconds (1..5) to sample count using effective step."""
+    eff = max(10.0, float(step_us) + float(overhead_us))
+    clamped = max(_WIN_MIN_S, min(_WIN_MAX_S, int(win_s)))
+    return max(1000, int(round(clamped * 1_000_000.0 / eff)))
+
+
 def run_live_read(
     session,
     on_actions: Optional[Callable[[object, Path], None]] = None,
@@ -618,6 +760,9 @@ def run_live_read(
     cur_freq = float(cfg.freq_mhz)
     cur_preset = cfg.preset if cfg.preset in presets.PRESETS else presets.DEFAULT_OOK_PRESET
     cur_denoise = bool(getattr(cfg, "denoise_enabled", False))
+    # Per-modulation live soft-squelch (ASK default OFF, FSK default 3.0) and max window (1-5s, default 2s).
+    sq_by_mod = dict(_DEFAULT_SQ_BY_MOD)
+    win_by_mod = {"ASK": _DEFAULT_WIN_S, "FSK": _DEFAULT_WIN_S}
     tx_btn_idx = 0  # index into _TX_BUTTONS (0 = keep captured button)
     hop_enabled = False
     hop_idx = 0
@@ -682,7 +827,7 @@ def run_live_read(
 
     worker = DecodeWorker(cfg.kat_path, kat_available=kat_ok, on_update=_on_decode)
     extractor = StreamFrameExtractor(
-        min_gap_samples=int(getattr(cfg, "min_gap_samples", 400)),
+        min_gap_samples=int(getattr(cfg, "min_gap_samples", 900)),
         min_runs=10,
         denoise_enabled=cur_denoise,
         denoise_min_samples=int(getattr(cfg, "denoise_min_samples", 2)),
@@ -692,6 +837,18 @@ def run_live_read(
 
     radio = session.radio()
 
+    def _apply_mod_settings() -> None:
+        mod = presets.mod_key(cur_preset)
+        sq = sq_by_mod[mod]
+        win_s = win_by_mod[mod]
+        extractor.fsk_squelch = (sq > 0.0)
+        extractor.fsk_squelch_open = sq
+        extractor.max_frame_samples = _max_samples_for_window(
+            win_s, cfg.step_for(cur_preset), cfg.overhead_for(cur_preset)
+        )
+
+    _apply_mod_settings()
+
     def _tune_and_start(full_preset: bool = True) -> None:
         step = cfg.step_for(cur_preset)
         if full_preset:
@@ -699,6 +856,7 @@ def run_live_read(
         else:
             radio.set_frequency(cur_freq, idle=0.08)
         radio.cmd("flush", idle=0.08)
+        _apply_mod_settings()
         extractor.reset()
         radio.start_rxraw(step)
 
@@ -767,6 +925,9 @@ def run_live_read(
         sel = _selected_frame()
         sel_txt = f"#{sel.seq}" if sel is not None else "-"
         btn_txt = _TX_BUTTONS[tx_btn_idx] or "same"
+        cur_sq = sq_by_mod[mod]
+        cur_win = win_by_mod[mod]
+        sq_lbl = f"{cur_sq:.1f}" if cur_sq > 0.0 else "OFF"
         sep = "-" * min(68, max_col)
 
         header_lines: List[str] = [
@@ -777,8 +938,8 @@ def run_live_read(
                 max_col,
             ),
             _clip(
-                f"Btn:{btn_txt} | Sel:{sel_txt} | Fr:{seq}({decoded_count}) | "
-                f"Dn:{'ON' if cur_denoise else 'OFF'} | Hop:{hop_txt}",
+                f"Btn:{btn_txt} | Sq:{sq_lbl} | Win:{cur_win}s | Sel:{sel_txt} | "
+                f"Fr:{seq}({decoded_count}) | Dn:{'ON' if cur_denoise else 'OFF'} | Hop:{hop_txt}",
                 max_col,
             ),
         ]
@@ -802,7 +963,7 @@ def run_live_read(
             sep,
             _clip(f"Status: {status_note}", max_col),
             _clip("[Up/Down/j/k] sel [Enter/t] TX [b] btn [e] act [s] save", max_col),
-            _clip("[f] freq [p] preset [h] hop [c] clr [d] denoise [w] wf [q] quit", max_col),
+            _clip("[f] frq [p] pre [+/-] sq [m] win [h] hop [c] clr [d] dn [w] wf [q] quit", max_col),
         ]
 
         max_frame_rows = max(2, rows - len(header_lines) - len(footer_lines))
@@ -923,7 +1084,14 @@ def run_live_read(
             if now - last_act_tick >= 0.15:
                 tr, hi, tot = extractor.pop_activity()
                 lane = hop_idx if hop_enabled else None
-                waterfall.push(tr, hi, tot, lane=lane)
+                cur_mod = presets.mod_key(cur_preset)
+                cur_sq = sq_by_mod[cur_mod]
+                sq_floor = max(1.6, cur_sq - 0.4) if cur_sq > 0.0 else 2.0
+                waterfall.push(
+                    tr, hi, tot, lane=lane,
+                    fsk_mode=(cur_mod == "FSK"),
+                    fsk_floor=sq_floor,
+                )
                 last_act_tick = now
                 dirty.set()
 
@@ -1103,6 +1271,46 @@ def run_live_read(
                         work = Path(cfg.work_dir).expanduser()
                         saved = save_live_frame(target, work)
                         status_note = f"Saved #{target.seq} -> {saved.name}"
+                    dirty.set()
+                elif k in ("+", "="):
+                    cur_mod = presets.mod_key(cur_preset)
+                    cur_sq = sq_by_mod[cur_mod]
+                    cur_sq = 2.0 if cur_sq <= 0.0 else min(6.0, round(cur_sq + 0.2, 1))
+                    sq_by_mod[cur_mod] = cur_sq
+                    _apply_mod_settings()
+                    def_v = _DEFAULT_SQ_BY_MOD[cur_mod]
+                    def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
+                    status_note = f"{cur_mod} squelch: {cur_sq:.1f} (def {def_lbl}, 0=reset)"
+                    dirty.set()
+                elif k == "-":
+                    cur_mod = presets.mod_key(cur_preset)
+                    cur_sq = sq_by_mod[cur_mod]
+                    cur_sq = 0.0 if cur_sq <= 2.0 else round(cur_sq - 0.2, 1)
+                    sq_by_mod[cur_mod] = cur_sq
+                    _apply_mod_settings()
+                    def_v = _DEFAULT_SQ_BY_MOD[cur_mod]
+                    def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
+                    sq_lbl = "OFF" if cur_sq <= 0.0 else f"{cur_sq:.1f}"
+                    status_note = f"{cur_mod} squelch: {sq_lbl} (def {def_lbl}, 0=reset)"
+                    dirty.set()
+                elif k == "0":
+                    cur_mod = presets.mod_key(cur_preset)
+                    sq_by_mod[cur_mod] = _DEFAULT_SQ_BY_MOD[cur_mod]
+                    win_by_mod[cur_mod] = _DEFAULT_WIN_S
+                    _apply_mod_settings()
+                    def_v = sq_by_mod[cur_mod]
+                    def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
+                    status_note = f"{cur_mod} reset: sq={def_lbl}, win={_DEFAULT_WIN_S}s"
+                    dirty.set()
+                elif k == "m":
+                    cur_mod = presets.mod_key(cur_preset)
+                    nxt = win_by_mod[cur_mod] + 1
+                    win_by_mod[cur_mod] = _WIN_MIN_S if nxt > _WIN_MAX_S else nxt
+                    _apply_mod_settings()
+                    status_note = (
+                        f"{cur_mod} max window: {win_by_mod[cur_mod]}s "
+                        f"({extractor.max_frame_samples} samp, def {_DEFAULT_WIN_S}s)"
+                    )
                     dirty.set()
 
             # 5) Redraw UI at most ~10 Hz when dirty.
