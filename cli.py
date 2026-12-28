@@ -2123,6 +2123,13 @@ def _opt_value(argv: list, name: str) -> Optional[str]:
 def _auto_detect_kat(cfg) -> Optional[str]:
     """If cfg.kat_path is unset or not runnable, try the Termux KAT build path
     and PATH, saving the first working binary. Falls back gracefully to None."""
+    try:
+        try:
+            from . import katcli
+        except ImportError:
+            import katcli  # type: ignore
+    except Exception:
+        return None
     cur = (cfg.kat_path or "").strip()
     if cur:
         ver = katcli.version(cur)
