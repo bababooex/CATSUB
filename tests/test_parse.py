@@ -563,6 +563,23 @@ def test_liveread():
           and liveread._max_samples_for_window(9, 50, 8.27) == s5,
           (s1, s2, s5))
 
+    # 11) Persisted squelch_by_mod and window_s_by_mod round-trip through config.save/load.
+    with tempfile.TemporaryDirectory() as d:
+        cp = Path(d) / "catsub.json"
+        c_out = config.Config()
+        c_out.set_squelch(2.6, "OOK650")
+        c_out.set_squelch(3.8, "FM476")
+        c_out.set_window_s(4, "OOK650")
+        c_out.set_window_s(1, "FM476")
+        config.save(c_out, cp)
+        c_in = config.load(cp)
+        check("squelch_by_mod and window_s_by_mod round-trip via JSON",
+              c_in.squelch_for("OOK270") == 2.6
+              and c_in.squelch_for("FM238") == 3.8
+              and c_in.window_s_for("OOK270") == 4
+              and c_in.window_s_for("FM238") == 1,
+              (c_in.squelch_by_mod, c_in.window_s_by_mod))
+
 
 def main():
     test_parse()

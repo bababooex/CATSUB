@@ -177,9 +177,9 @@ Live hotkeys:
 - `b` - cycle the TX button on the fly (`same` / `lock` / `unlock` / `trunk` / `panic`).
 - `e` - open the full **Decode & Next** actions menu for the selected frame (custom button, steps ahead, keep/discard).
 - `f` / `p` - cycle frequency / preset (`ASK` and `FSK` calibrations, squelch, and window switch automatically).
-- `+` / `-` - tune soft squelch live, stored separately for `ASK` (default `OFF`, optional for noisy OOK environments) and `FSK` (default `3.0`); `0` resets squelch & window to defaults.
-- `m` - cycle max capture window length (`1–5 s`, default `2 s`), stored separately for `ASK` and `FSK`.
-- `h` - toggle frequency hopping (`433.92 <-> 868.35 MHz`, auto-pauses when a signal arrives).
+- `+` / `-` - tune soft squelch live, stored separately and persisted to `catsub.json` for `ASK` (default `OFF`, optional for noisy OOK environments) and `FSK` (default `3.0`); `0` resets & saves squelch & window to defaults.
+- `m` - cycle max capture window length (`1–5 s`, default `2 s`), stored separately and persisted to `catsub.json` for `ASK` and `FSK`.
+- `h` - cycle hopping mode: `OFF` -> **Freq hop** (`433.92 <-> 868.35 MHz`) -> **Mod hop** (`ASK <-> FSK` on the current frequency, e.g. `OOK650 <-> FM476`); auto-pauses when a signal arrives.
 - `s` / `c` / `d` / `w` / `q` - save selected frame as `.sub` + `.meta`, clear screen/history, toggle denoise, toggle waterfall, quit.
 
 ### 4. Manual capture, decode & replay

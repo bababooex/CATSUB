@@ -22,5 +22,13 @@
   "press_lead_s": 2.0,
   "ui": "auto",
   "kat_path": "",
-  "work_dir": "captures"
+  "work_dir": "captures",
+  "squelch_by_mod": {
+    "ASK": 0.0,
+    "FSK": 3.0
+  },
+  "window_s_by_mod": {
+    "ASK": 2,
+    "FSK": 2
+  }
 }

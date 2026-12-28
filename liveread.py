@@ -28,10 +28,11 @@ from pathlib import Path
 from typing import Callable, Deque, List, Optional, Sequence, Tuple
 
 try:  # package import (python -m catsub.cli)
-    from . import capture, katcli, parse, presets, replay
+    from . import capture, config, katcli, parse, presets, replay
     from .serialio import RadioError
 except ImportError:  # flat import (python cli.py)
     import capture  # type: ignore
+    import config  # type: ignore
     import katcli  # type: ignore
     import parse  # type: ignore
     import presets  # type: ignore
@@ -52,6 +53,7 @@ _SPARK_CHARS = " ▁▂▃▄▅▆▇█"
 _WF_CHARS = " ·░▒▓█"
 _HOP_FREQS_MHZ = (433.92, 868.35)
 _HOP_INTERVAL_S = 1.5
+_MOD_HOP_INTERVAL_S = 2.0
 _HOP_HOLD_ON_SIGNAL_S = 4.0
 
 
@@ -760,11 +762,26 @@ def run_live_read(
     cur_freq = float(cfg.freq_mhz)
     cur_preset = cfg.preset if cfg.preset in presets.PRESETS else presets.DEFAULT_OOK_PRESET
     cur_denoise = bool(getattr(cfg, "denoise_enabled", False))
-    # Per-modulation live soft-squelch (ASK default OFF, FSK default 3.0) and max window (1-5s, default 2s).
-    sq_by_mod = dict(_DEFAULT_SQ_BY_MOD)
-    win_by_mod = {"ASK": _DEFAULT_WIN_S, "FSK": _DEFAULT_WIN_S}
+    # Per-modulation live soft-squelch (ASK default OFF, FSK default 3.0) and max window (1-5s, default 2s),
+    # loaded from and persisted back to catsub.json.
+    if hasattr(cfg, "squelch_for") and hasattr(cfg, "window_s_for"):
+        sq_by_mod = {
+            "ASK": cfg.squelch_for(presets.DEFAULT_OOK_PRESET),
+            "FSK": cfg.squelch_for(presets.DEFAULT_FSK_PRESET),
+        }
+        win_by_mod = {
+            "ASK": cfg.window_s_for(presets.DEFAULT_OOK_PRESET),
+            "FSK": cfg.window_s_for(presets.DEFAULT_FSK_PRESET),
+        }
+    else:
+        sq_by_mod = dict(_DEFAULT_SQ_BY_MOD)
+        win_by_mod = {"ASK": _DEFAULT_WIN_S, "FSK": _DEFAULT_WIN_S}
+    last_preset_by_mod = {
+        "ASK": cur_preset if presets.mod_key(cur_preset) == "ASK" else presets.DEFAULT_OOK_PRESET,
+        "FSK": cur_preset if presets.mod_key(cur_preset) == "FSK" else presets.DEFAULT_FSK_PRESET,
+    }
     tx_btn_idx = 0  # index into _TX_BUTTONS (0 = keep captured button)
-    hop_enabled = False
+    hop_mode = "off"  # "off" | "freq" (433.92/868.35) | "mod" (ASK/FSK on current freq)
     hop_idx = 0
     hop_next_at = 0.0
     show_waterfall = True
@@ -847,6 +864,16 @@ def run_live_read(
             win_s, cfg.step_for(cur_preset), cfg.overhead_for(cur_preset)
         )
 
+    def _persist_live_tuning() -> None:
+        if hasattr(cfg, "squelch_by_mod"):
+            cfg.squelch_by_mod = dict(sq_by_mod)
+        if hasattr(cfg, "window_s_by_mod"):
+            cfg.window_s_by_mod = dict(win_by_mod)
+        try:
+            config.save(cfg)
+        except OSError:
+            pass
+
     _apply_mod_settings()
 
     def _tune_and_start(full_preset: bool = True) -> None:
@@ -921,7 +948,12 @@ def run_live_read(
         step = cfg.step_for(cur_preset)
         oh = cfg.overhead_for(cur_preset)
         mod = presets.mod_key(cur_preset)
-        hop_txt = f"ON ({'/'.join(f'{f:g}' for f in _HOP_FREQS_MHZ)})" if hop_enabled else "OFF"
+        if hop_mode == "freq":
+            hop_txt = f"FRQ ({'/'.join(f'{f:g}' for f in _HOP_FREQS_MHZ)})"
+        elif hop_mode == "mod":
+            hop_txt = f"MOD ({last_preset_by_mod['ASK']}/{last_preset_by_mod['FSK']})"
+        else:
+            hop_txt = "OFF"
         sel = _selected_frame()
         sel_txt = f"#{sel.seq}" if sel is not None else "-"
         btn_txt = _TX_BUTTONS[tx_btn_idx] or "same"
@@ -944,11 +976,17 @@ def run_live_read(
             ),
         ]
         if show_waterfall:
-            if hop_enabled:
+            if hop_mode == "freq":
                 half = wf_width // 2
                 wf_hdr = (
                     f"Waterfall: |{_HOP_FREQS_MHZ[0]:^{half}g}"
                     f"{_HOP_FREQS_MHZ[1]:^{wf_width - half}g}|"
+                )
+            elif hop_mode == "mod":
+                half = wf_width // 2
+                wf_hdr = (
+                    f"Waterfall: |{last_preset_by_mod['ASK']:^{half}}"
+                    f"{last_preset_by_mod['FSK']:^{wf_width - half}}|"
                 )
             else:
                 wf_hdr = f"Waterfall: |{f'{cur_freq:g} MHz (newest at top)':^{wf_width}}|"
@@ -1075,15 +1113,15 @@ def run_live_read(
                     )
                     history.append(lf)
                     worker.submit(lf)
-                    # Hold frequency hopping briefly so repeats aren't cut off.
-                    if hop_enabled:
+                    # Hold hopping briefly so repeats aren't cut off.
+                    if hop_mode != "off":
                         hop_next_at = now + _HOP_HOLD_ON_SIGNAL_S
                     dirty.set()
 
             # 2) Update top-to-bottom waterfall every 150 ms.
             if now - last_act_tick >= 0.15:
                 tr, hi, tot = extractor.pop_activity()
-                lane = hop_idx if hop_enabled else None
+                lane = hop_idx if hop_mode != "off" else None
                 cur_mod = presets.mod_key(cur_preset)
                 cur_sq = sq_by_mod[cur_mod]
                 sq_floor = max(1.6, cur_sq - 0.4) if cur_sq > 0.0 else 2.0
@@ -1095,14 +1133,23 @@ def run_live_read(
                 last_act_tick = now
                 dirty.set()
 
-            # 3) Frequency hopping tick.
-            if hop_enabled and now >= hop_next_at:
+            # 3) Frequency / modulation hopping tick.
+            if hop_mode == "freq" and now >= hop_next_at:
                 hop_idx = (hop_idx + 1) % len(_HOP_FREQS_MHZ)
                 cur_freq = _HOP_FREQS_MHZ[hop_idx]
                 radio.stop_rxraw()
                 _tune_and_start(full_preset=False)
                 hop_next_at = time.monotonic() + _HOP_INTERVAL_S
                 status_note = f"Hopped to {cur_freq:g} MHz"
+                dirty.set()
+            elif hop_mode == "mod" and now >= hop_next_at:
+                mod_pair = (last_preset_by_mod["ASK"], last_preset_by_mod["FSK"])
+                hop_idx = (hop_idx + 1) % len(mod_pair)
+                cur_preset = mod_pair[hop_idx]
+                radio.stop_rxraw()
+                _tune_and_start(full_preset=True)
+                hop_next_at = time.monotonic() + _MOD_HOP_INTERVAL_S
+                status_note = f"Mod hop -> {cur_preset} ({presets.mod_key(cur_preset)}) @ {cur_freq:g} MHz"
                 dirty.set()
 
             # 4) Handle live hotkeys.
@@ -1221,7 +1268,8 @@ def run_live_read(
                         status_note = f"Resumed RX after actions on #{target.seq}"
                     dirty.set()
                 elif k == "f":
-                    hop_enabled = False
+                    if hop_mode == "freq":
+                        hop_mode = "off"
                     # Pick next frequency in COMMON_FREQS_MHZ.
                     try:
                         idx = min(
@@ -1236,23 +1284,38 @@ def run_live_read(
                     status_note = f"Tuned to {cur_freq:g} MHz"
                     dirty.set()
                 elif k == "p":
+                    if hop_mode == "mod":
+                        hop_mode = "off"
                     idx = preset_list.index(cur_preset) if cur_preset in preset_list else 0
                     cur_preset = preset_list[(idx + 1) % len(preset_list)]
+                    last_preset_by_mod[presets.mod_key(cur_preset)] = cur_preset
                     radio.stop_rxraw()
                     _tune_and_start(full_preset=True)
                     status_note = f"Switched preset to {cur_preset} ({presets.mod_key(cur_preset)})"
                     dirty.set()
                 elif k == "h":
-                    hop_enabled = not hop_enabled
-                    if hop_enabled:
+                    if hop_mode == "off":
+                        hop_mode = "freq"
                         hop_idx = 0
                         cur_freq = _HOP_FREQS_MHZ[0]
                         radio.stop_rxraw()
                         _tune_and_start(full_preset=False)
                         hop_next_at = time.monotonic() + _HOP_INTERVAL_S
-                        status_note = "Frequency hopping ON (auto-pauses on signal)"
+                        status_note = "Freq hop ON (433.92/868.35 MHz, auto-pauses on signal)"
+                    elif hop_mode == "freq":
+                        hop_mode = "mod"
+                        mod_pair = (last_preset_by_mod["ASK"], last_preset_by_mod["FSK"])
+                        hop_idx = 0 if presets.mod_key(cur_preset) == "ASK" else 1
+                        cur_preset = mod_pair[hop_idx]
+                        radio.stop_rxraw()
+                        _tune_and_start(full_preset=True)
+                        hop_next_at = time.monotonic() + _MOD_HOP_INTERVAL_S
+                        status_note = (
+                            f"Mod hop ON ({mod_pair[0]}/{mod_pair[1]} @ {cur_freq:g} MHz)"
+                        )
                     else:
-                        status_note = f"Frequency hopping OFF (locked at {cur_freq:g} MHz)"
+                        hop_mode = "off"
+                        status_note = f"Hop OFF (locked at {cur_freq:g} MHz {cur_preset})"
                     dirty.set()
                 elif k == "d":
                     cur_denoise = not cur_denoise
@@ -1278,9 +1341,10 @@ def run_live_read(
                     cur_sq = 2.0 if cur_sq <= 0.0 else min(6.0, round(cur_sq + 0.2, 1))
                     sq_by_mod[cur_mod] = cur_sq
                     _apply_mod_settings()
+                    _persist_live_tuning()
                     def_v = _DEFAULT_SQ_BY_MOD[cur_mod]
                     def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
-                    status_note = f"{cur_mod} squelch: {cur_sq:.1f} (def {def_lbl}, 0=reset)"
+                    status_note = f"{cur_mod} squelch: {cur_sq:.1f} (saved, def {def_lbl})"
                     dirty.set()
                 elif k == "-":
                     cur_mod = presets.mod_key(cur_preset)
@@ -1288,28 +1352,31 @@ def run_live_read(
                     cur_sq = 0.0 if cur_sq <= 2.0 else round(cur_sq - 0.2, 1)
                     sq_by_mod[cur_mod] = cur_sq
                     _apply_mod_settings()
+                    _persist_live_tuning()
                     def_v = _DEFAULT_SQ_BY_MOD[cur_mod]
                     def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
                     sq_lbl = "OFF" if cur_sq <= 0.0 else f"{cur_sq:.1f}"
-                    status_note = f"{cur_mod} squelch: {sq_lbl} (def {def_lbl}, 0=reset)"
+                    status_note = f"{cur_mod} squelch: {sq_lbl} (saved, def {def_lbl})"
                     dirty.set()
                 elif k == "0":
                     cur_mod = presets.mod_key(cur_preset)
                     sq_by_mod[cur_mod] = _DEFAULT_SQ_BY_MOD[cur_mod]
                     win_by_mod[cur_mod] = _DEFAULT_WIN_S
                     _apply_mod_settings()
+                    _persist_live_tuning()
                     def_v = sq_by_mod[cur_mod]
                     def_lbl = "OFF" if def_v <= 0.0 else f"{def_v:.1f}"
-                    status_note = f"{cur_mod} reset: sq={def_lbl}, win={_DEFAULT_WIN_S}s"
+                    status_note = f"{cur_mod} reset & saved: sq={def_lbl}, win={_DEFAULT_WIN_S}s"
                     dirty.set()
                 elif k == "m":
                     cur_mod = presets.mod_key(cur_preset)
                     nxt = win_by_mod[cur_mod] + 1
                     win_by_mod[cur_mod] = _WIN_MIN_S if nxt > _WIN_MAX_S else nxt
                     _apply_mod_settings()
+                    _persist_live_tuning()
                     status_note = (
                         f"{cur_mod} max window: {win_by_mod[cur_mod]}s "
-                        f"({extractor.max_frame_samples} samp, def {_DEFAULT_WIN_S}s)"
+                        f"({extractor.max_frame_samples} samp, saved)"
                     )
                     dirty.set()
 

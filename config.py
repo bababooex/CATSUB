@@ -107,6 +107,10 @@ class Config:
     ui: str = "auto"
     kat_path: str = "kat"
     work_dir: str = str(Path.home() / "catsub-captures")
+    # Live Read soft-squelch threshold per modulation (ASK default OFF=0.0, FSK default 3.0).
+    squelch_by_mod: Dict[str, float] = field(default_factory=lambda: {"ASK": 0.0, "FSK": 3.0})
+    # Live Read max capture window in seconds (1..5, default 2) per modulation.
+    window_s_by_mod: Dict[str, int] = field(default_factory=lambda: {"ASK": 2, "FSK": 2})
 
     def overhead_for(self, preset: Optional[str] = None) -> float:
         """Calibrated overhead for `preset`'s modulation (default: the current
@@ -127,6 +131,28 @@ class Config:
     def set_step(self, value: int, preset: Optional[str] = None) -> None:
         """Store a calibrated rxraw step for `preset`'s modulation (default: the current one)."""
         self.rxraw_step_by_mod[presets.mod_key(preset if preset is not None else self.preset)] = int(value)
+
+    def squelch_for(self, preset: Optional[str] = None) -> float:
+        """Live Read soft-squelch threshold for `preset`'s modulation (ASK default 0.0, FSK default 3.0)."""
+        mod = presets.mod_key(preset if preset is not None else self.preset)
+        default = 3.0 if mod == "FSK" else 0.0
+        return float(self.squelch_by_mod.get(mod, default))
+
+    def set_squelch(self, value: float, preset: Optional[str] = None) -> None:
+        """Store Live Read soft-squelch threshold for `preset`'s modulation."""
+        mod = presets.mod_key(preset if preset is not None else self.preset)
+        self.squelch_by_mod[mod] = round(max(0.0, min(6.0, float(value))), 1)
+
+    def window_s_for(self, preset: Optional[str] = None) -> int:
+        """Live Read max capture window (1..5 s, default 2) for `preset`'s modulation."""
+        mod = presets.mod_key(preset if preset is not None else self.preset)
+        val = int(self.window_s_by_mod.get(mod, 2))
+        return max(1, min(5, val))
+
+    def set_window_s(self, value: int, preset: Optional[str] = None) -> None:
+        """Store Live Read max capture window (1..5 s) for `preset`'s modulation."""
+        mod = presets.mod_key(preset if preset is not None else self.preset)
+        self.window_s_by_mod[mod] = max(1, min(5, int(value)))
 
     @property
     def effective_step_us(self) -> float:
@@ -203,11 +229,12 @@ def load(path: Optional[Path] = None) -> Config:
                 setattr(cfg, key, float(value))
             elif isinstance(current, dict):
                 if isinstance(value, dict):
-                    # rxraw_step_by_mod's int steps go over serial with atoi() like
-                    # rxraw_step_us (see its field comment); every other dict here holds
-                    # calibrated overheads, which are rarely whole numbers.
-                    elem = int if key == "rxraw_step_by_mod" else float
-                    setattr(cfg, key, {str(k): elem(v) for k, v in value.items()})
+                    # rxraw_step_by_mod and window_s_by_mod hold integers;
+                    # overhead_by_mod and squelch_by_mod hold floats.
+                    elem = int if key in ("rxraw_step_by_mod", "window_s_by_mod") else float
+                    merged = dict(current)
+                    merged.update({str(k): elem(v) for k, v in value.items()})
+                    setattr(cfg, key, merged)
             else:
                 setattr(cfg, key, str(value))
         except (TypeError, ValueError):
