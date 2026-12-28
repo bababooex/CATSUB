@@ -342,10 +342,9 @@ class Radio:
         ser = self._port()
         stale = self._pending(ser)
         if stale:
-            try:
-                ser.read(stale)
-            except Exception as exc:
-                raise RadioError(f"Read failed on {self.port}: {exc}") from exc
+            # If the Arduino was left streaming rxraw from an interrupted
+            # session, stop it cleanly before issuing a fresh rxraw command.
+            self.stop_rxraw()
 
         window = max(0.5, float(seconds))
         self.write(f"rxraw {int(step_us)}")
@@ -373,8 +372,9 @@ class Radio:
             else:
                 time.sleep(_POLL_S)
 
-        # Drain any trailing bytes so the next command starts on a clean line.
-        self._read_bursts(time.monotonic() + 0.12, idle=0.12)
+        # Cleanly exit rxraw ("Stopping the sniffer.") so the Arduino is back
+        # at the command prompt for Live Read or subsequent calibrations.
+        self.stop_rxraw()
         return chunks
 
     def start_rxraw(self, step_us: int) -> None:
