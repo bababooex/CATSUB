@@ -2120,14 +2120,45 @@ def _opt_value(argv: list, name: str) -> Optional[str]:
     return None
 
 
+def _auto_detect_kat(cfg) -> Optional[str]:
+    """If cfg.kat_path is unset or not runnable, try the Termux KAT build path
+    and PATH, saving the first working binary. Falls back gracefully to None."""
+    cur = (cfg.kat_path or "").strip()
+    if cur:
+        ver = katcli.version(cur)
+        if ver:
+            return ver
+    candidates = [
+        str(Path.home() / "KAT" / "target" / "release" / "kat"),
+        "kat",
+    ]
+    for cand in candidates:
+        if cand == cur:
+            continue
+        ver = katcli.version(cand)
+        if ver:
+            cfg.kat_path = cand
+            try:
+                config.save(cfg)
+            except OSError:
+                pass
+            print(f"[quick] KAT auto-detected: {cand} ({ver})", flush=True)
+            return ver
+    print("[quick] KAT not found (continuing without KAT).", flush=True)
+    return None
+
+
 def _run_quick_start(
     session: Session,
     calibrate: bool = True,
     cal_seconds: float = 7.0,
     chip_override: Optional[str] = None,
 ) -> int:
-    """One-shot fast path: Termux USB bridge -> ASK/FSK loop-rate cal -> Live Read -> exit."""
+    """One-shot fast path: KAT detect -> Termux USB bridge -> ASK/FSK cal -> Live Read -> exit."""
     cfg = session.cfg
+
+    # 0) Auto-detect KAT (e.g. ~/KAT/target/release/kat on Termux) if not already set.
+    _auto_detect_kat(cfg)
 
     # 1) Auto-connect Termux USB bridge when running inside Termux.
     if shutil.which("termux-usb"):
