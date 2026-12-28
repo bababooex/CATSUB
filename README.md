@@ -186,8 +186,7 @@ Default configuration is 0 overhead and 50 us step for both ASK and FSK.
 in a background thread with KAT, and shows a top-to-bottom SDR-style signal activity
 waterfall that adapts to your terminal size (works cleanly in Termux even with the
 on-screen keyboard open). On FSK presets, a built-in **soft FM squelch** filters out
-continuous thermal hiss automatically and keeps the waterfall quiet until a real
-signal arrives.
+continuous thermal hiss automatically and makes captures more consistent.
 
 Live hotkeys:
 - `Up`/`Down` (or `j`/`k`) - select a captured frame (auto-follows the latest decoded frame).
