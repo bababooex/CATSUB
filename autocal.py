@@ -305,7 +305,7 @@ def measure_loop_rate(
 def run_loop_rate_calibration(
     radio,
     cfg,
-    seconds: float = 4.0,
+    seconds: float = 7.0,
     step_us: Optional[int] = None,
     on_start: Optional[Callable[[float], None]] = None,
 ) -> Optional[LoopRateResult]:

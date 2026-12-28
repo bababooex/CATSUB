@@ -915,7 +915,7 @@ def _cmd_calibrate_loop_rate(session: Session) -> None:
         "This measures the firmware + UART loop overhead and checks whether your\n"
         "baud rate is keeping up. Use KAT sweep then to trim FSK protocols, if needed.\n",
     )
-    seconds = ui.ask_float("Measurement duration in seconds", default=4.0)
+    seconds = ui.ask_float("Measurement duration in seconds", default=7.0)
     if seconds is None or seconds <= 0:
         return
     try:
@@ -1165,7 +1165,7 @@ def cmd_calibrate(session: Session) -> None:
         f"overhead: {cfg.overhead_for():g} us | "
         f"baud: {cfg.baud}\n\n"
         "Frequency for calibration is set from settings, it does not allow change on the go.\n"
-        "Tip: run Measure firmware loop rate option first (takes 4 s, needs no fob), "
+        "Tip: run Measure firmware loop rate option first (takes 7 s, needs no fob), "
         "then optionally refine exact protocol with KAT decode sweep.\n"
         "Manual calibration is older and not very precise, so not recommended."
     )
