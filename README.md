@@ -9,12 +9,19 @@ Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://g
 
 ## Images
 Although visuals look pretty old school, it seems better than working in command line directly and it is enough for this purpose.
-|     |     |
-|:---:|:---:|
-| ![capture](images/hondav1.png) | ![decode](images/kiav0.png) |
-| Decoded two Honda V1 frames | Option to emulate next code for Kia V0 |
-| ![capture](images/live_read.jpg) | ![decode](images/frequency.png) |
-| Live read mode in termux | Selection of most used subghz frequencies |
+
+Emulation and decoding in older recraw and rxraw modes
+|     |
+|:---:|
+| ![capture](images/hondav1.png) |
+| Decoded two Honda V1 frames | 
+| ![decode](images/kiav0.png) |
+| Option to emulate next code for Kia V0 |
+
+Live read and decode mode running in termux directly
+|     |
+|:---:|
+| ![capture](images/live_read.jpg) | 
 
 ## Requirements
 
