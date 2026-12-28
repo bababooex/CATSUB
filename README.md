@@ -13,8 +13,8 @@ Although visuals look pretty old school, it seems better than working in command
 |:---:|:---:|
 | ![capture](images/hondav1.png) | ![decode](images/kiav0.png) |
 | Decoded two Honda V1 frames | Option to emulate next code for Kia V0 |
-| ![capture](images/menu.png) | ![decode](images/frequency.png) |
-| Main program menu along with config info above | Selection of most used subghz frequencies |
+| ![capture](images/live_read.jpg) | ![decode](images/frequency.png) |
+| Live read mode in termux | Selection of most used subghz frequencies |
 
 ## Requirements
 
