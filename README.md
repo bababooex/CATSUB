@@ -21,7 +21,7 @@ Emulation and decoding in older recraw and rxraw modes
 Live read and decode mode running in termux directly
 |     |
 |:---:|
-| ![capture](images/live_read_mode.jpg) | 
+| ![capture](images/live_read.jpg) | 
 
 ## Requirements
 
