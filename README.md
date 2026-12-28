@@ -32,6 +32,11 @@ pip install pyserial
 
 Then run it with `bash run.sh` or `python cli.py`. No build step, plain Python.
 
+Quick-start CLI flags (great for Termux):
+- `bash run.sh --quick` (or `-q`) - auto-connects the Termux USB bridge (reuses a running one, remembers your USB-UART chip), runs loop-rate calibration for ASK & FSK (`7 s` default, `--cal-sec=N` to change), jumps straight into **Live Read**, and exits when you press `q`.
+- `bash run.sh --live` - auto-connects the Termux USB bridge and jumps straight into **Live Read** without re-calibrating (exits on `q`).
+- Optional: `--chip=cp210x|ch340|ft232r`, `--cal-sec=7`, `--no-cal`, `--help`.
+
 ## Running on Android (Termux)
 
 Termux (no root) cannot open `/dev/ttyUSB0` or the raw USB device directly - only

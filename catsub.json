@@ -30,5 +30,6 @@
   "window_s_by_mod": {
     "ASK": 2,
     "FSK": 2
-  }
+  },
+  "termux_chip": ""
 }

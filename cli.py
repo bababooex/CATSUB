@@ -1736,38 +1736,76 @@ def _termux_usb_stop() -> None:
 _TERMUX_BRIDGE_LOG = Path("/data/data/com.termux/files/usr/tmp/termux_usb_bridge.log")
 
 
-def _termux_usb_autostart(cfg) -> Optional[str]:
+def _termux_bridge_running_url() -> Optional[str]:
+    """Return the socket:// URL if termux_usb_bridge.py is already running."""
+    running = subprocess.run(["pgrep", "-f", "termux_usb_bridge.py"],
+                             capture_output=True, text=True).stdout.strip()
+    if not running:
+        return None
+    try:
+        lines = _TERMUX_BRIDGE_LOG.read_text().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if "socket: socket://" in line:
+            return line.split("socket: ", 1)[1].strip()
+    return None
+
+
+def _termux_usb_autostart(
+    cfg,
+    quick: bool = False,
+    chip_override: Optional[str] = None,
+) -> Optional[str]:
     """Runs `termux-usb -l`, lets the operator pick a device (if more than
     one) and the chip, kills any already-running bridge (its port would
     otherwise be taken, see termux_usb_bridge.py's own git history for that
     exact failure), launches a fresh one through `termux-usb -e` in the
-    background, and waits for its log to report the socket URL."""
+    background, and waits for its log to report the socket URL.
+
+    When `quick=True` (used by `--quick`/`--live`), reuses an already-running
+    bridge if present, avoids blocking OK modals, auto-picks the first USB
+    device, and reuses `cfg.termux_chip` once saved."""
+    def _notify(title: str, text: str) -> None:
+        if quick:
+            print(f"[quick] {title}: {text}", flush=True)
+        else:
+            ui.msg(title, text)
+
     if not shutil.which("termux-usb"):
-        ui.msg("Not on Termux", "termux-usb was not found - this only works "
-               "inside Termux, with termux-api installed (pkg install "
-               "termux-api) and the Termux:API app.")
+        _notify("Not on Termux", "termux-usb was not found - this only works "
+                "inside Termux, with termux-api installed (pkg install "
+                "termux-api) and the Termux:API app.")
         return None
     bridge_path = Path(__file__).resolve().parent / "termux_usb_bridge.py"
     if not bridge_path.exists():
-        ui.msg("Bridge script missing", f"Expected {bridge_path}")
+        _notify("Bridge script missing", f"Expected {bridge_path}")
         return None
+
+    if quick:
+        live_url = _termux_bridge_running_url()
+        if live_url:
+            print(f"[quick] Reusing running Termux USB bridge: {live_url}", flush=True)
+            return live_url
 
     try:
         out = subprocess.run(["termux-usb", "-l"], capture_output=True,
                              text=True, timeout=10).stdout
     except Exception as exc:
-        ui.msg("termux-usb -l failed", str(exc))
+        _notify("termux-usb -l failed", str(exc))
         return None
     try:
         devices = json.loads(out)
     except ValueError:
         devices = [line.strip() for line in out.splitlines() if line.strip()]
     if not devices:
-        ui.msg("No USB device found", "Check the OTG cable/adapter and that "
-               "the device is plugged in, then try again.")
+        _notify("No USB device found", "Check the OTG cable/adapter and that "
+                "the device is plugged in, then try again.")
         return None
-    if len(devices) == 1:
+    if len(devices) == 1 or quick:
         device = devices[0]
+        if quick and len(devices) > 1:
+            print(f"[quick] Multiple USB devices found, using first: {device}", flush=True)
     else:
         index = ui.menu("Pick a USB device", devices,
                         "termux-usb -l found more than one.")
@@ -1776,17 +1814,31 @@ def _termux_usb_autostart(cfg) -> Optional[str]:
         device = devices[index]
 
     chip_items = ["cp210x", "ch340", "ft232r"]
-    chip_index = ui.menu("Chip", chip_items, f"Device: {device}")
-    if chip_index is None:
-        return None
-    chip = chip_items[chip_index]
+    chosen = (chip_override or "").strip().lower()
+    if chosen not in chip_items and quick:
+        saved_chip = str(getattr(cfg, "termux_chip", "") or "").strip().lower()
+        if saved_chip in chip_items:
+            chosen = saved_chip
+    if chosen in chip_items:
+        chip = chosen
+    else:
+        chip_index = ui.menu("Chip", chip_items, f"Device: {device}")
+        if chip_index is None:
+            return None
+        chip = chip_items[chip_index]
+    if getattr(cfg, "termux_chip", "") != chip:
+        cfg.termux_chip = chip
+        try:
+            config.save(cfg)
+        except OSError:
+            pass
 
     # A stale instance from a previous attempt would still be holding the
     # port, and the new one fails to bind it instead of taking over - this
     # bit us for real once (see termux_usb_bridge.py's own git log).
     running = subprocess.run(["pgrep", "-f", "termux_usb_bridge.py"],
                              capture_output=True, text=True).stdout.strip()
-    if running and not ui.confirm(
+    if running and not quick and not ui.confirm(
             "Bridge already running",
             "A termux_usb_bridge.py process is already running (pid(s) "
             f"{running}) - stop it and start a fresh one?"):
@@ -1801,12 +1853,12 @@ def _termux_usb_autostart(cfg) -> Optional[str]:
     # time (confirmed on hardware: it just silently does nothing without a
     # prior grant) - request it explicitly first and wait for the Android
     # dialog, same as a manual `termux-usb -r <device>` would.
-    ui.msg("Grant USB permission",
-          "Android will ask for permission to access the USB device - allow it.")
+    _notify("Grant USB permission",
+            "Android will ask for permission to access the USB device - allow it.")
     try:
         subprocess.run(["termux-usb", "-r", device], timeout=30)
     except Exception as exc:
-        ui.msg("termux-usb -r failed", str(exc))
+        _notify("termux-usb -r failed", str(exc))
         return None
 
     cmd = f"python3 {bridge_path} --chip {chip} --baud {cfg.baud} --fd"
@@ -1815,7 +1867,7 @@ def _termux_usb_autostart(cfg) -> Optional[str]:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
     except Exception as exc:
-        ui.msg("Could not start termux-usb", str(exc))
+        _notify("Could not start termux-usb", str(exc))
         return None
 
     deadline = time.monotonic() + 15.0
@@ -1831,9 +1883,9 @@ def _termux_usb_autostart(cfg) -> Optional[str]:
             if "socket: socket://" in line:
                 url = line.split("socket: ", 1)[1].strip()
     if not url:
-        ui.msg("Bridge did not come up in time", f"Last log lines:\n{tail}")
+        _notify("Bridge did not come up in time", f"Last log lines:\n{tail}")
         return None
-    ui.msg("Bridge started", f"Using {url}")
+    _notify("Bridge started", f"Using {url} (chip={chip}, baud={cfg.baud})")
     return url
 
 
@@ -2039,12 +2091,129 @@ def cmd_live_read(session: Session) -> None:
     liveread.run_live_read(session, on_actions=_decode_and_next)
 
 
+_CLI_HELP = """Usage: python cli.py [options]   (or: bash run.sh [options])
+
+Options:
+  -q, --quick           Connect Termux USB bridge (if on Termux), auto-calibrate
+                        ASK & FSK loop rate (default 7 s), then launch Live Read
+                        and exit when Live Read closes.
+  --live                Connect Termux USB bridge (if on Termux) and jump straight
+                        into Live Read without re-calibrating; exit on quit.
+  --no-cal              Skip calibration when used with --quick.
+  --cal-sec=N           Loop-rate calibration duration in seconds (default: 7).
+  --chip=CHIP           Termux USB-UART chip (cp210x | ch340 | ft232r), saved to config.
+  --ui=BACKEND          Force UI backend (auto | whiptail | curses | plain).
+  --plain, --no-ui      Shortcut for --ui=plain.
+  -h, --help            Show this help message and exit.
+"""
+
+
+def _opt_value(argv: list, name: str) -> Optional[str]:
+    """Extract `--name=val` or `--name val` from argv."""
+    prefix = f"--{name}="
+    flag = f"--{name}"
+    for i, arg in enumerate(argv):
+        if arg.startswith(prefix):
+            return arg.split("=", 1)[1]
+        if arg == flag and i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def _run_quick_start(
+    session: Session,
+    calibrate: bool = True,
+    cal_seconds: float = 7.0,
+    chip_override: Optional[str] = None,
+) -> int:
+    """One-shot fast path: Termux USB bridge -> ASK/FSK loop-rate cal -> Live Read -> exit."""
+    cfg = session.cfg
+
+    # 1) Auto-connect Termux USB bridge when running inside Termux.
+    if shutil.which("termux-usb"):
+        url = _termux_usb_autostart(cfg, quick=True, chip_override=chip_override)
+        if not url:
+            return 1
+        if cfg.port != url:
+            cfg.port = url
+            config.save(cfg)
+            session.drop()
+    elif chip_override:
+        cfg.termux_chip = chip_override.strip().lower()
+        config.save(cfg)
+
+    # 2) Auto-calibrate loop rate for ASK and FSK (7 s default).
+    #    Because rxraw <step> timing depends only on the AVR loop + step_us,
+    #    a single measurement applies identically to both ASK and FSK whenever
+    #    they share the same rxraw_step_us; if their steps differ, measure both.
+    if calibrate:
+        ask_step = cfg.step_for(presets.DEFAULT_OOK_PRESET)
+        fsk_step = cfg.step_for(presets.DEFAULT_FSK_PRESET)
+        orig_preset = cfg.preset
+        targets = (
+            [("ASK & FSK", orig_preset, ask_step, (presets.DEFAULT_OOK_PRESET, presets.DEFAULT_FSK_PRESET))]
+            if ask_step == fsk_step
+            else [
+                ("ASK", presets.DEFAULT_OOK_PRESET, ask_step, (presets.DEFAULT_OOK_PRESET,)),
+                ("FSK", presets.DEFAULT_FSK_PRESET, fsk_step, (presets.DEFAULT_FSK_PRESET,)),
+            ]
+        )
+        try:
+            for label, tune_preset, step_val, apply_presets in targets:
+                cfg.preset = tune_preset
+                print(
+                    f"[quick] Calibrating {label} loop rate "
+                    f"(step={step_val} us, {cal_seconds:g} s, no fob needed)...",
+                    flush=True,
+                )
+                res = autocal.run_loop_rate_calibration(
+                    session.radio(), cfg, seconds=float(cal_seconds), step_us=step_val
+                )
+                if res is not None:
+                    for pkey in apply_presets:
+                        cfg.set_overhead(res.overhead_us, pkey)
+                    print(
+                        f"[quick] {label} calibrated: {step_val} + {res.overhead_us:.2f} = "
+                        f"{res.effective_step_us:.2f} us "
+                        f"({res.total_bits:,} samples in {res.duration_s:.1f} s)",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[quick] Warning: {label} calibration got insufficient data "
+                        "(keeping existing overhead).",
+                        flush=True,
+                    )
+        except RadioError as exc:
+            session.drop()
+            print(f"[quick] Radio error during calibration: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            cfg.preset = orig_preset
+            config.save(cfg)
+
+    # 3) Jump straight into Live Read and exit when the user quits.
+    try:
+        cmd_live_read(session)
+    except RadioError as exc:
+        session.drop()
+        print(f"[quick] Radio error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def main(argv: Optional[list] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "-h" in argv or "--help" in argv:
+        print(_CLI_HELP)
+        return 0
+
     cfg = config.load()
 
     # --ui=whiptail|curses|plain (a flag wins over the config and the env var).
-    forced = next((a.split("=", 1)[1] for a in argv if a.startswith("--ui=")), None)
+    forced = _opt_value(argv, "ui")
     if forced is None:
         for flag in ("--no-ui", "--plain"):
             if flag in argv:
@@ -2055,7 +2224,31 @@ def main(argv: Optional[list] = None) -> int:
         os.environ["CATSUB_UI"] = cfg.ui
         ui.reset()
 
+    quick_mode = ("--quick" in argv) or ("-q" in argv)
+    live_mode = "--live" in argv
+    no_cal = "--no-cal" in argv
+    chip_override = _opt_value(argv, "chip")
+    cal_sec_raw = _opt_value(argv, "cal-sec")
+    cal_seconds = 7.0
+    if cal_sec_raw is not None:
+        try:
+            cal_seconds = max(1.0, float(cal_sec_raw))
+        except ValueError:
+            print(f"Invalid --cal-sec value: {cal_sec_raw!r}", file=sys.stderr)
+            return 2
+
     session = Session(cfg)
+    if quick_mode or live_mode:
+        try:
+            return _run_quick_start(
+                session,
+                calibrate=(quick_mode and not no_cal),
+                cal_seconds=cal_seconds,
+                chip_override=chip_override,
+            )
+        finally:
+            session.close()
+
     items = [
         "Live Read",
         "Capture (rxraw) -> .sub",

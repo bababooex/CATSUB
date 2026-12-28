@@ -111,6 +111,8 @@ class Config:
     squelch_by_mod: Dict[str, float] = field(default_factory=lambda: {"ASK": 0.0, "FSK": 3.0})
     # Live Read max capture window in seconds (1..5, default 2) per modulation.
     window_s_by_mod: Dict[str, int] = field(default_factory=lambda: {"ASK": 2, "FSK": 2})
+    # Remembered Termux USB-UART bridge chip (cp210x | ch340 | ft232r) for --quick/--live.
+    termux_chip: str = ""
 
     def overhead_for(self, preset: Optional[str] = None) -> float:
         """Calibrated overhead for `preset`'s modulation (default: the current
