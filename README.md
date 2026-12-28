@@ -10,18 +10,24 @@ Translation layer between **CC1101 + Arduino** (firmware [cc1101-tool](https://g
 ## Images
 Although visuals look pretty old school, it seems better than working in command line directly and it is enough for this purpose.
 
-Emulation and decoding in older recraw and rxraw modes
-|     |
-|:---:|
-| ![capture](images/hondav1.png) |
-| Decoded two Honda V1 frames | 
-| ![decode](images/kiav0.png) |
-| Option to emulate next code for Kia V0 |
-
-Live read and decode mode running in termux directly
-|     |
-|:---:|
-| ![capture](images/live_read.jpg) | 
+<table>
+  <tr>
+    <td rowspan="2" align="center" valign="middle">
+      <img src="images/live_read.jpg" width="240" alt="Live Read in Termux"><br>
+      <sub>Live Read &amp; decode running directly in Termux</sub>
+    </td>
+    <td align="center" valign="middle">
+      <img src="images/hondav1.png" width="420" alt="Honda V1 decode"><br>
+      <sub>Decoded two Honda V1 frames (rxraw / recraw)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle">
+      <img src="images/kiav0.png" width="420" alt="Kia V0 emit-next"><br>
+      <sub>Option to emulate next code for Kia V0</sub>
+    </td>
+  </tr>
+</table>
 
 ## Requirements
 
