@@ -1497,6 +1497,46 @@ def cmd_decode(session: Session) -> None:
     _decode_and_next(session, path)
 
 
+def _inspect_sub_path(cfg, path: Path) -> None:
+    """Run Raw Inspector on `path` and display the formatted report."""
+    try:
+        try:
+            from . import inspector
+        except ImportError:
+            import inspector  # type: ignore
+    except Exception as exc:
+        ui.msg("Inspector error", f"Cannot import inspector: {exc}")
+        return
+    if not path.exists():
+        ui.msg("Missing file", str(path))
+        return
+    rep = inspector.inspect_sub_file(
+        path,
+        step_us=cfg.effective_step_us,
+        kat_path=cfg.kat_path,
+    )
+    ui.msg("RAW Inspector", inspector.format_report(rep))
+
+
+def cmd_inspect(session: Session) -> None:
+    """Pick a saved .sub file and inspect its raw pulse timing & KAT protocol hints."""
+    cfg = session.cfg
+    subs = sorted(_work(cfg).glob("*.sub"))
+    items = [path.name for path in subs] + ["Other path..."]
+    index = ui.menu("Inspect .sub (RAW)", items,
+                    "Analyze pulse timings, coding, and similar KAT protocols.")
+    if index is None:
+        return
+    if index == len(subs):
+        name = ui.ask("Path to .sub file", "")
+        if not name:
+            return
+        path = Path(name).expanduser()
+    else:
+        path = subs[index]
+    _inspect_sub_path(cfg, path)
+
+
 def _after_save(session: Session, result) -> None:
     """Offer to decode right after a .sub is saved, so it is not a separate trip
     through the menu. A no-op for RETRY, a raw-dump-only save, or a cancelled one."""
@@ -1533,7 +1573,12 @@ def _decode_and_next(session: Session, path: Path) -> None:
         ui.msg("KAT error", error)
         return
     if not decodes:
-        ui.msg("No match", f"{path.name}: KAT recognised nothing.")
+        if ui.confirm(
+            "No match",
+            f"{path.name}: KAT recognised nothing.\n\n"
+            "Open RAW Inspector to check pulse timings & similar KAT protocols?",
+        ):
+            _inspect_sub_path(cfg, path)
         return
     lines = [f"{i + 1}. {item}" for i, item in enumerate(decodes)]
     ui.msg("Decoded", "\n".join(lines))
@@ -2295,6 +2340,7 @@ def main(argv: Optional[list] = None) -> int:
         "Replay .sub",
         "Calibrate timing",
         "Decode with KAT",
+        "Inspect .sub (RAW)",
         "Settings",
         "Quit",
     ]
@@ -2306,7 +2352,8 @@ def main(argv: Optional[list] = None) -> int:
         4: cmd_replay,
         5: cmd_calibrate,
         6: cmd_decode,
-        7: cmd_settings,
+        7: cmd_inspect,
+        8: cmd_settings,
     }
     try:
         while True:

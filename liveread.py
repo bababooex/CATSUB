@@ -28,11 +28,12 @@ from pathlib import Path
 from typing import Callable, Deque, List, Optional, Sequence, Tuple
 
 try:  # package import (python -m catsub.cli)
-    from . import capture, config, katcli, parse, presets, replay
+    from . import capture, config, inspector, katcli, parse, presets, replay
     from .serialio import RadioError
 except ImportError:  # flat import (python cli.py)
     import capture  # type: ignore
     import config  # type: ignore
+    import inspector  # type: ignore
     import katcli  # type: ignore
     import parse  # type: ignore
     import presets  # type: ignore
@@ -1000,7 +1001,7 @@ def run_live_read(
         footer_lines: List[str] = [
             sep,
             _clip(f"Status: {status_note}", max_col),
-            _clip("[Up/Down/j/k] sel [Enter/t] TX [b] btn [e] act [s] save", max_col),
+            _clip("[Up/Down/j/k] sel [Enter/t] TX [b] btn [i] insp [e] act [s] save", max_col),
             _clip("[f] frq [p] pre [+/-] sq [m] win [h] hop [c] clr [d] dn [w] wf [q] quit", max_col),
         ]
 
@@ -1237,6 +1238,46 @@ def run_live_read(
                                 status_note = f"TX failed: {exc}"
                             finally:
                                 _tune_and_start(full_preset=True)
+                    dirty.set()
+                elif k == "i":
+                    target = _selected_frame()
+                    if target is None:
+                        status_note = "Nothing captured yet to inspect."
+                    else:
+                        radio.stop_rxraw()
+                        if is_tty:
+                            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+                            sys.stdout.flush()
+                        if old_term is not None:
+                            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
+                        try:
+                            pulses = parse.runs_to_pulses(target.runs, target.effective_step_us)
+                            rep = inspector.inspect_pulses(
+                                pulses,
+                                source_name=f"#{target.seq} ({target.timestamp})",
+                                freq_hz=int(round(target.freq_mhz * 1e6)),
+                                preset_key=target.preset,
+                                step_us=target.effective_step_us,
+                                kat_path=cfg.kat_path,
+                            )
+                            cols = max(40, shutil.get_terminal_size((64, 24)).columns - 1)
+                            sys.stdout.write("\n" + inspector.format_report(rep, max_width=cols) + "\n\n")
+                            sys.stdout.write("Press Enter to return to Live Read...")
+                            sys.stdout.flush()
+                            try:
+                                input()
+                            except (EOFError, KeyboardInterrupt):
+                                pass
+                        finally:
+                            if old_term is not None:
+                                tty.setcbreak(sys.stdin.fileno())
+                                termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+                            keys.clear()
+                            if is_tty:
+                                sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+                                sys.stdout.flush()
+                            _tune_and_start(full_preset=True)
+                        status_note = f"Resumed RX after inspecting #{target.seq}"
                     dirty.set()
                 elif k == "e":
                     target = _selected_frame()

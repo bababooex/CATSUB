@@ -19,6 +19,7 @@ for _p in (ROOT, PKG):
 import autocal  # noqa: E402
 import capture  # noqa: E402
 import config  # noqa: E402
+import inspector  # noqa: E402
 import katcli  # noqa: E402
 import liveread  # noqa: E402
 import parse  # noqa: E402
@@ -581,6 +582,99 @@ def test_liveread():
               (c_in.squelch_by_mod, c_in.window_s_by_mod))
 
 
+def test_inspector():
+    print("inspector:")
+    mock_db = [
+        {
+            "name": "Princeton", "make": "Generic", "category": "Gate",
+            "coding": "Pwm", "rf": "AM", "te_short": 400, "te_long": 1200,
+            "bits": 24, "frequencies": [433920000], "presets": ["AM650"],
+        },
+        {
+            "name": "Kia V0", "make": "Kia/Hyundai", "category": "Vehicle",
+            "coding": "Pwm", "rf": "Both", "te_short": 250, "te_long": 500,
+            "bits": 61, "frequencies": [315000000, 433920000], "presets": ["FM476", "AM650"],
+        },
+        {
+            "name": "MockManchFM", "make": "Test", "category": "Vehicle",
+            "coding": "Manchester", "rf": "FM", "te_short": 250, "te_long": 500,
+            "bits": 40, "frequencies": [433920000], "presets": ["FM476"],
+        },
+    ]
+
+    # 1) Princeton-like PWM 1:3 (400/1200 us, 24 bits, 3 repeats + 12.4 ms sync gap).
+    pattern = "101011001110001010100110"
+    one_frame = []
+    for ch in pattern:
+        if ch == "1":
+            one_frame.extend([(True, 1200), (False, 400)])
+        else:
+            one_frame.extend([(True, 400), (False, 1200)])
+    one_frame.extend([(True, 400), (False, 12400)])
+    princeton_pulses = one_frame * 3
+
+    rep = inspector.inspect_pulses(
+        princeton_pulses,
+        source_name="test_princeton.sub",
+        freq_hz=433_920_000,
+        preset_key="OOK650",
+        step_us=58.0,
+        db_entries=mock_db,
+    )
+    check("inspector estimates TE_short ~400 and TE_long ~1200",
+          rep.te_short_us is not None and 370 <= rep.te_short_us <= 430
+          and rep.te_long_us is not None and 1150 <= rep.te_long_us <= 1250,
+          (rep.te_short_us, rep.te_long_us))
+    check("inspector classifies PWM (1:3) and counts 3 repeats / 24 bits",
+          rep.coding_guess == "PWM (1:3)" and rep.subframe_count == 3
+          and rep.est_bits_per_frame == 24 and rep.bitstream_preview == pattern,
+          (rep.coding_guess, rep.subframe_count, rep.est_bits_per_frame, rep.bitstream_preview))
+    check("inspector ranks Princeton #1 from KAT DB",
+          bool(rep.hints) and rep.hints[0].name == "Princeton" and rep.hints[0].score >= 85.0,
+          rep.hints[:2])
+
+    # 2) Manchester FM signal (~250/500 us with S+S and L+L transitions).
+    manch_frame = (
+        [(True, 250), (False, 250), (True, 500), (False, 500),
+         (True, 250), (False, 500), (True, 500), (False, 250)] * 5
+        + [(False, 6000)]
+    )
+    rep_m = inspector.inspect_pulses(
+        manch_frame * 2,
+        freq_hz=433_920_000,
+        preset_key="FM476",
+        step_us=55.0,
+        db_entries=mock_db,
+    )
+    check("inspector classifies Manchester and ranks FM Manchester #1",
+          rep_m.coding_guess == "Manchester"
+          and bool(rep_m.hints) and rep_m.hints[0].name == "MockManchFM",
+          (rep_m.coding_guess, rep_m.hints[:2]))
+
+    # 3) +15% drifted TE still matches Princeton and emits TE drift note.
+    drifted = [(lvl, int(round(d * 1.15))) for lvl, d in princeton_pulses]
+    rep_d = inspector.inspect_pulses(
+        drifted, freq_hz=433_920_000, preset_key="OOK650", step_us=58.0, db_entries=mock_db
+    )
+    check("inspector catches +15% drifted TE and reports drift note",
+          bool(rep_d.hints) and rep_d.hints[0].name == "Princeton"
+          and "+15%" in rep_d.hints[0].note,
+          rep_d.hints[:1])
+
+    # 4) inspect_sub_file + format_report round-trip.
+    with tempfile.TemporaryDirectory() as d:
+        sub_p = Path(d) / "princeton.sub"
+        sub_p.write_text(
+            parse.pulses_to_sub(princeton_pulses, 433_920_000, "FuriHalSubGhzPresetOok650Async"),
+            encoding="utf-8",
+        )
+        rep_f = inspector.inspect_sub_file(sub_p, step_us=58.0, db_entries=mock_db)
+        txt = inspector.format_report(rep_f)
+        check("inspect_sub_file + format_report renders histogram and KAT hints",
+              "Pulse histogram" in txt and "Princeton" in txt and "PWM (1:3)" in txt,
+              txt[:200])
+
+
 def main():
     test_parse()
     test_presets()
@@ -589,6 +683,7 @@ def main():
     test_autocal()
     test_replay()
     test_liveread()
+    test_inspector()
     print()
     if FAILS:
         print(f"{len(FAILS)} FAILED: {', '.join(FAILS)}")
