@@ -12,13 +12,15 @@ Analyzes Flipper `.sub` files or live `LiveFrame` pulse streams offline:
 from __future__ import annotations
 
 import json
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 try:  # package import (python -m catsub.cli)
-    from . import parse, presets
+    from . import katcli, parse, presets
 except ImportError:  # flat import (python cli.py)
+    import katcli  # type: ignore
     import parse  # type: ignore
     import presets  # type: ignore
 
@@ -561,3 +563,187 @@ def format_report(rep: InspectReport, max_width: int = 62) -> str:
             lines.append(f"  - {tip}")
 
     return "\n".join(lines)
+
+
+@dataclass
+class AutoFixResult:
+    ok: bool
+    decodes: List[katcli.Decode] = field(default_factory=list)
+    method: str = ""
+    scale_factor: float = 1.0
+    fixed_sub_text: Optional[str] = None
+    probes: int = 0
+    error: Optional[str] = None
+
+
+def _scale_pulses(pulses: Sequence[parse.Pulse], factor: float) -> List[parse.Pulse]:
+    """Uniformly scale every pulse duration by `factor` (pure timing calibration fix)."""
+    return [(bool(lvl), max(10, int(round(abs(int(d)) * factor)))) for lvl, d in pulses if int(d) != 0]
+
+
+def _denoise_pulses(pulses: Sequence[parse.Pulse], min_us: float) -> List[parse.Pulse]:
+    """Absorb short isolated noise spikes (<= `min_us`) into neighboring pulses while
+    preserving total duration (same duration-preserving principle as `parse.denoise_runs`)."""
+    out: List[Tuple[bool, int]] = []
+    for lvl, dur in pulses:
+        d = abs(int(dur))
+        if d == 0:
+            continue
+        b = bool(lvl)
+        if d <= min_us and out:
+            prev_lvl, prev_d = out[-1]
+            out[-1] = (prev_lvl, prev_d + d)
+        elif out and out[-1][0] == b:
+            prev_lvl, prev_d = out[-1]
+            out[-1] = (prev_lvl, prev_d + d)
+        else:
+            out.append((b, d))
+    return out
+
+
+def _soft_snap_pulses(
+    pulses: Sequence[parse.Pulse],
+    te_short: float,
+    te_long: float,
+    tol: float = 0.28,
+) -> List[parse.Pulse]:
+    """Gently pull pulses already inside the short/long cluster tolerance toward
+    `(te_short, te_long)` to reduce CC1101 quantization jitter. Leaves gaps and
+    out-of-cluster pulses untouched."""
+    s_lo, s_hi = te_short * (1.0 - tol), te_short * (1.0 + tol)
+    l_lo, l_hi = te_long * (1.0 - tol), te_long * (1.0 + tol)
+    # Prevent overlap if te_short and te_long are close (1:2).
+    mid = 0.5 * (te_short + te_long)
+    s_hi = min(s_hi, mid)
+    l_lo = max(l_lo, mid)
+
+    ti_s = max(10, int(round(te_short)))
+    ti_l = max(10, int(round(te_long)))
+    out: List[parse.Pulse] = []
+    for lvl, dur in pulses:
+        d = abs(int(dur))
+        if d == 0:
+            continue
+        if s_lo <= d <= s_hi:
+            out.append((bool(lvl), ti_s))
+        elif l_lo <= d <= l_hi:
+            out.append((bool(lvl), ti_l))
+        else:
+            out.append((bool(lvl), d))
+    return out
+
+
+def try_autofix_decode(
+    pulses: Sequence[parse.Pulse],
+    freq_hz: int,
+    preset_sub_name: str,
+    report: InspectReport,
+    kat_path: str,
+    *,
+    step_us: Optional[float] = None,
+    decode_fn: Optional[Callable[[str], Tuple[List[katcli.Decode], Optional[str]]]] = None,
+) -> AutoFixResult:
+    """Try safe timing/denoise corrections on temporary `.sub` copies and verify
+    each candidate with `kat --decode`. Stops on the first verified KAT decode.
+
+    Order of attempts (least invasive first):
+      1. Pure spike denoise (if spike noise >= 5%).
+      2. Pure time-scale toward top KAT protocol hints (fixes calibration drift).
+      3. Denoise + time-scale toward top KAT protocol hints.
+      4. Denoise + soft quantization snap toward top 2 KAT hints.
+    """
+    clean = [(bool(lvl), abs(int(d))) for lvl, d in pulses if int(d) != 0]
+    if not clean:
+        return AutoFixResult(ok=False, error="No pulses to fix.")
+
+    run_decode = decode_fn or (lambda path_str: katcli.decode(kat_path, path_str))
+    noise_cut = max(110.0, 2.1 * float(step_us)) if step_us else 110.0
+    denoised = _denoise_pulses(clean, noise_cut)
+
+    attempts: List[Tuple[str, float, List[parse.Pulse]]] = []
+    if report.short_noise_pct >= 5.0 and len(denoised) < len(clean):
+        attempts.append(("denoise", 1.0, denoised))
+
+    seen_te: set = set()
+    if report.te_short_us and report.te_short_us > 0:
+        for hint in report.hints[:4]:
+            key = (hint.te_short, hint.te_long)
+            if key in seen_te:
+                continue
+            seen_te.add(key)
+            scale = float(hint.te_short) / float(report.te_short_us)
+            if 0.70 <= scale <= 1.38 and abs(scale - 1.0) >= 0.03:
+                attempts.append((
+                    f"scale x{scale:.2f} ({hint.name})",
+                    scale,
+                    _scale_pulses(clean, scale),
+                ))
+                if len(denoised) < len(clean):
+                    attempts.append((
+                        f"denoise + scale x{scale:.2f} ({hint.name})",
+                        scale,
+                        _scale_pulses(denoised, scale),
+                    ))
+
+    # Final pass: soft-snap quantization jitter toward top 2 hints.
+    seen_snap: set = set()
+    for hint in report.hints[:2]:
+        key = (hint.te_short, hint.te_long)
+        if key in seen_snap:
+            continue
+        seen_snap.add(key)
+        base = denoised if len(denoised) < len(clean) else clean
+        scale = (
+            float(hint.te_short) / float(report.te_short_us)
+            if (report.te_short_us and report.te_short_us > 0) else 1.0
+        )
+        scaled_base = _scale_pulses(base, scale) if (0.70 <= scale <= 1.38) else base
+        attempts.append((
+            f"soft-snap ({hint.name} {hint.te_short}/{hint.te_long}us)",
+            scale if 0.70 <= scale <= 1.38 else 1.0,
+            _soft_snap_pulses(scaled_base, hint.te_short, hint.te_long),
+        ))
+
+    if not attempts:
+        return AutoFixResult(ok=False, error="No correction candidates (no KAT hints or spike noise).")
+
+    probes = 0
+    with tempfile.TemporaryDirectory(prefix="catsub_autofix_") as tmpdir:
+        tmp_sub = Path(tmpdir) / "probe.sub"
+        for label, scale, cand_pulses in attempts:
+            probes += 1
+            sub_text = parse.pulses_to_sub(cand_pulses, freq_hz, preset_sub_name)
+            tmp_sub.write_text(sub_text, encoding="utf-8")
+            decodes, err = run_decode(str(tmp_sub))
+            if err:
+                return AutoFixResult(ok=False, probes=probes, error=err)
+            if decodes:
+                return AutoFixResult(
+                    ok=True,
+                    decodes=decodes,
+                    method=label,
+                    scale_factor=scale,
+                    fixed_sub_text=sub_text,
+                    probes=probes,
+                )
+    return AutoFixResult(ok=False, probes=probes, error="KAT still did not decode after corrections.")
+
+
+def format_autofix(res: AutoFixResult, current_eff_step_us: Optional[float] = None) -> str:
+    """Format an `AutoFixResult` for display in Live Read or CLI dialogs."""
+    if not res.ok:
+        return f"Auto-fix failed after {res.probes} probe(s): {res.error or 'no match'}"
+    lines = [
+        f"Auto-fix SUCCEEDED ({res.method}, {res.probes} probe(s))!",
+    ]
+    for i, dec in enumerate(res.decodes, 1):
+        lines.append(f"  {i}. {dec}")
+    if current_eff_step_us and abs(res.scale_factor - 1.0) >= 0.03:
+        suggested = current_eff_step_us * res.scale_factor
+        delta = suggested - current_eff_step_us
+        lines.append(
+            f"Calibration hint: effective step ~{suggested:.2f} us "
+            f"({delta:+.2f} us vs current {current_eff_step_us:.2f} us)."
+        )
+    return "\n".join(lines)
+

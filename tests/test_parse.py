@@ -674,6 +674,24 @@ def test_inspector():
               "Pulse histogram" in txt and "Princeton" in txt and "PWM (1:3)" in txt,
               txt[:200])
 
+    # 5) try_autofix_decode recovers a +15% drifted signal via time-scale and verifies via KAT.
+    def mock_kat_strict(sub_path: str):
+        _, _, ps = parse.sub_to_pulses(Path(sub_path).read_text(encoding="utf-8"))
+        shorts = [d for _, d in ps if 320 <= d <= 480]
+        if len(shorts) >= 20:
+            return [katcli.Decode("Princeton", "raw", 433920000, "key=A1B2C3")], None
+        return [], None
+
+    fix_ok = inspector.try_autofix_decode(
+        drifted, 433_920_000, "FuriHalSubGhzPresetOok650Async", rep_d, "kat",
+        step_us=58.0, decode_fn=mock_kat_strict,
+    )
+    fix_msg = inspector.format_autofix(fix_ok, current_eff_step_us=58.0)
+    check("try_autofix_decode scales +15% drifted signal and decodes with KAT",
+          fix_ok.ok and fix_ok.decodes[0].protocol == "Princeton"
+          and "scale" in fix_ok.method and "Calibration hint" in fix_msg,
+          (fix_ok.ok, fix_ok.method, fix_msg))
+
 
 def main():
     test_parse()

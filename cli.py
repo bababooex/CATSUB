@@ -1498,7 +1498,7 @@ def cmd_decode(session: Session) -> None:
 
 
 def _inspect_sub_path(cfg, path: Path) -> None:
-    """Run Raw Inspector on `path` and display the formatted report."""
+    """Run Raw Inspector on `path`, display the report, and optionally try auto-fix."""
     try:
         try:
             from . import inspector
@@ -1510,12 +1510,54 @@ def _inspect_sub_path(cfg, path: Path) -> None:
     if not path.exists():
         ui.msg("Missing file", str(path))
         return
-    rep = inspector.inspect_sub_file(
-        path,
+    text = path.read_text(encoding="utf-8", errors="replace")
+    freq_hz, preset_sub, pulses = parse.sub_to_pulses(text)
+    preset_key = presets.preset_for_sub(preset_sub)
+    rep = inspector.inspect_pulses(
+        pulses,
+        source_name=path.name,
+        freq_hz=freq_hz,
+        preset_key=preset_key,
         step_us=cfg.effective_step_us,
         kat_path=cfg.kat_path,
     )
     ui.msg("RAW Inspector", inspector.format_report(rep))
+
+    if not (rep.hints or rep.short_noise_pct >= 5.0):
+        return
+    try:
+        try:
+            from . import katcli
+        except ImportError:
+            import katcli  # type: ignore
+        if not katcli.version(cfg.kat_path):
+            return
+    except Exception:
+        return
+
+    if not ui.confirm(
+        "Auto-fix & re-decode",
+        "Try safe timing/denoise auto-fix on a temporary copy and re-decode with KAT?\n"
+        "(Your original .sub file will not be modified.)",
+    ):
+        return
+    fix_res = inspector.try_autofix_decode(
+        pulses,
+        freq_hz or cfg.freq_hz,
+        preset_sub or presets.sub_name(cfg.preset),
+        rep,
+        cfg.kat_path,
+        step_us=cfg.effective_step_us,
+    )
+    ui.msg(
+        "Auto-fix result",
+        inspector.format_autofix(fix_res, current_eff_step_us=cfg.effective_step_us),
+    )
+    if fix_res.ok and fix_res.fixed_sub_text:
+        fixed_path = path.with_name(f"{path.stem}_fixed{path.suffix}")
+        if ui.confirm("Save fixed copy?", f"Save corrected .sub to {fixed_path.name}?"):
+            fixed_path.write_text(fix_res.fixed_sub_text, encoding="utf-8")
+            ui.msg("Saved", str(fixed_path))
 
 
 def cmd_inspect(session: Session) -> None:

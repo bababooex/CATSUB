@@ -1262,12 +1262,39 @@ def run_live_read(
                             )
                             cols = max(40, shutil.get_terminal_size((64, 24)).columns - 1)
                             sys.stdout.write("\n" + inspector.format_report(rep, max_width=cols) + "\n\n")
-                            sys.stdout.write("Press Enter to return to Live Read...")
+                            can_fix = kat_ok and (bool(rep.hints) or rep.short_noise_pct >= 5.0)
+                            prompt = (
+                                "[f] try auto-fix & re-decode with KAT | [Enter] return: "
+                                if can_fix
+                                else "Press Enter to return to Live Read..."
+                            )
+                            sys.stdout.write(prompt)
                             sys.stdout.flush()
                             try:
-                                input()
+                                ans = input().strip().lower()
                             except (EOFError, KeyboardInterrupt):
-                                pass
+                                ans = ""
+                            if can_fix and ans == "f":
+                                sys.stdout.write("Running auto-fix probes with KAT...\n")
+                                sys.stdout.flush()
+                                fix_res = inspector.try_autofix_decode(
+                                    pulses,
+                                    int(round(target.freq_mhz * 1e6)),
+                                    presets.sub_name(target.preset),
+                                    rep,
+                                    cfg.kat_path,
+                                    step_us=target.effective_step_us,
+                                )
+                                sys.stdout.write(
+                                    "\n" + inspector.format_autofix(
+                                        fix_res, current_eff_step_us=target.effective_step_us
+                                    ) + "\n\nPress Enter to return to Live Read..."
+                                )
+                                sys.stdout.flush()
+                                try:
+                                    input()
+                                except (EOFError, KeyboardInterrupt):
+                                    pass
                         finally:
                             if old_term is not None:
                                 tty.setcbreak(sys.stdin.fileno())
