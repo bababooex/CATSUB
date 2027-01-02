@@ -691,6 +691,9 @@ def test_inspector():
           fix_ok.ok and fix_ok.decodes[0].protocol == "Princeton"
           and "scale" in fix_ok.method and "Calibration hint" in fix_msg,
           (fix_ok.ok, fix_ok.method, fix_msg))
+    check("suggested_overhead_us computes exact updated overhead",
+          inspector.suggested_overhead_us(50, 8.0, 1.1) == 13.8,
+          inspector.suggested_overhead_us(50, 8.0, 1.1))
 
 
 def main():

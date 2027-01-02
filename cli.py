@@ -1553,6 +1553,20 @@ def _inspect_sub_path(cfg, path: Path) -> None:
         "Auto-fix result",
         inspector.format_autofix(fix_res, current_eff_step_us=cfg.effective_step_us),
     )
+    if fix_res.ok and abs(fix_res.scale_factor - 1.0) >= 0.03:
+        t_preset = preset_key or cfg.preset
+        t_mod = presets.mod_key(t_preset)
+        t_step = cfg.step_for(t_preset)
+        old_oh = cfg.overhead_for(t_preset)
+        new_oh = inspector.suggested_overhead_us(t_step, old_oh, fix_res.scale_factor)
+        if ui.confirm(
+            "Apply calibration?",
+            f"Update {t_mod} overhead from {old_oh:g} us to {new_oh:g} us "
+            f"(effective step {t_step + new_oh:g} us) in catsub.json?",
+        ):
+            cfg.set_overhead(new_oh, t_preset)
+            config.save(cfg)
+            ui.msg("Saved", f"{t_mod} overhead = {new_oh:g} us (effective {t_step + new_oh:g} us).")
     if fix_res.ok and fix_res.fixed_sub_text:
         fixed_path = path.with_name(f"{path.stem}_fixed{path.suffix}")
         if ui.confirm("Save fixed copy?", f"Save corrected .sub to {fixed_path.name}?"):

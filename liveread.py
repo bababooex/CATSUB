@@ -1288,13 +1288,35 @@ def run_live_read(
                                 sys.stdout.write(
                                     "\n" + inspector.format_autofix(
                                         fix_res, current_eff_step_us=target.effective_step_us
-                                    ) + "\n\nPress Enter to return to Live Read..."
+                                    ) + "\n\n"
                                 )
+                                can_apply = fix_res.ok and abs(fix_res.scale_factor - 1.0) >= 0.03
+                                if can_apply:
+                                    new_oh = inspector.suggested_overhead_us(
+                                        target.step_us, target.overhead_us, fix_res.scale_factor
+                                    )
+                                    t_mod = presets.mod_key(target.preset)
+                                    sys.stdout.write(
+                                        f"[a] apply calibration ({t_mod} overhead -> {new_oh:g} us) "
+                                        "| [Enter] return: "
+                                    )
+                                else:
+                                    sys.stdout.write("Press Enter to return to Live Read...")
                                 sys.stdout.flush()
                                 try:
-                                    input()
+                                    ans2 = input().strip().lower()
                                 except (EOFError, KeyboardInterrupt):
-                                    pass
+                                    ans2 = ""
+                                if can_apply and ans2 == "a":
+                                    cfg.set_overhead(new_oh, target.preset)
+                                    try:
+                                        config.save(cfg)
+                                    except OSError:
+                                        pass
+                                    status_note = (
+                                        f"Applied {t_mod} calibration: "
+                                        f"overhead={new_oh:g} us (eff {target.step_us + new_oh:g} us)"
+                                    )
                         finally:
                             if old_term is not None:
                                 tty.setcbreak(sys.stdin.fileno())
@@ -1304,7 +1326,8 @@ def run_live_read(
                                 sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
                                 sys.stdout.flush()
                             _tune_and_start(full_preset=True)
-                        status_note = f"Resumed RX after inspecting #{target.seq}"
+                        if not status_note.startswith("Applied "):
+                            status_note = f"Resumed RX after inspecting #{target.seq}"
                     dirty.set()
                 elif k == "e":
                     target = _selected_frame()

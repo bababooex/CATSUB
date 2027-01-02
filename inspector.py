@@ -747,3 +747,15 @@ def format_autofix(res: AutoFixResult, current_eff_step_us: Optional[float] = No
         )
     return "\n".join(lines)
 
+
+def suggested_overhead_us(
+    step_us: int,
+    current_overhead_us: float,
+    scale_factor: float,
+) -> float:
+    """Compute the new `overhead_us` that produces `effective_step * scale_factor`."""
+    cur_eff = float(step_us) + float(current_overhead_us)
+    new_eff = cur_eff * float(scale_factor)
+    return round(new_eff - float(step_us), 2)
+
+
